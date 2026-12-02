@@ -170,7 +170,7 @@ pub fn per_minute_retry_wait(retry_after: Option<&str>, body: &str) -> Duration 
 }
 
 static EXP_BLOCKING_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(internship|internships|work experience|industry|professional|employment|years?)\b")
+    regex::Regex::new(r"(?i)\b(internship|internships|work experience|industry|professional|employment|co-?op|full-time)\b")
         .expect("valid regex")
 });
 
@@ -1744,6 +1744,8 @@ mod tests {
         assert!(!blocking_evidence_ok("experience", "required", excel_ev));
         assert!(blocking_evidence_ok("experience", "required", "Prior internship experience is required."));
         assert!(blocking_evidence_ok("experience", "preferred", excel_ev));
+        assert!(!blocking_evidence_ok("experience", "required", "At least 1 year of experience building backend solutions with Java."));
+        assert!(blocking_evidence_ok("experience", "required", "2+ years of professional experience required."));
 
         // citizenship required
         assert!(!blocking_evidence_ok("citizenship", "required", "Are you a U.S. citizen, a lawful permanent resident of the United States, an asylee, a refugee?"));
