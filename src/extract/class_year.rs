@@ -105,6 +105,10 @@ static PREFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(preferred|preference|preferably|ideally|a plus|desired|nice to have|typically|usually|generally|encouraged)\b").expect("valid regex")
 });
 
+static EXCLUSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(will not be considered|won't be considered|are not eligible|is not eligible|not be eligible|ineligible)\b").expect("valid regex")
+});
+
 static OTHER_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bfreshm[ea]n\w*|\bsophomore\w*|\bgraduat|class of").expect("valid regex")
 });
@@ -387,7 +391,7 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
         }
         sent_years.extend(extract_standing_years(sent, season_year, true));
         if !sent_years.is_empty() {
-            if PREFERENCE_RE.is_match(sent) {
+            if PREFERENCE_RE.is_match(sent) || EXCLUSION_RE.is_match(sent) {
                 if first_preferred_ev.is_none() {
                     first_preferred_ev = ev(Source::Description, sent);
                 }
@@ -599,6 +603,18 @@ mod tests {
         assert_eq!(
             cy("Open to rising seniors. Sophomore or junior standing preferred."),
             set(&[2028])
+        );
+        assert_eq!(
+            cy("Applicants who have graduated before September 2027 will not be considered unless they are starting a MS or PhD program after graduating."),
+            ClassYears::Unknown
+        );
+        assert_eq!(
+            cy("Students graduating after June 2028 are not eligible."),
+            ClassYears::Unknown
+        );
+        assert_eq!(
+            cy("Must graduate between December 2027 and May 2028. Applicants who graduated before 2026 will not be considered."),
+            set(&[2027, 2028])
         );
 
         let fact_2030 = class_years(&Input::from_text("2030 graduation year preferred."), 2027);

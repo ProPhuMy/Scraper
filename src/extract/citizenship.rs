@@ -23,6 +23,11 @@ static US_PERSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bus persons?\b").expect("valid regex")
 });
 
+static US_PERSON_REQUIREMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(must|required|requires|require|only|limited to|restricted to)\b")
+        .expect("valid regex")
+});
+
 static PERM_RESIDENT_REQUIRED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bpermanent residents?\b.*?\b(must|only)\b|\b(must|only)\b.*?\bpermanent residents?\b")
         .expect("valid regex")
@@ -128,7 +133,7 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
 
         let citizen_req = !sent.contains("not only") && US_CITIZEN_REQUIRED_RE.is_match(sent);
-        let us_person = US_PERSON_RE.is_match(sent);
+        let us_person = US_PERSON_RE.is_match(sent) && US_PERSON_REQUIREMENT_RE.is_match(sent);
         let perm_res = PERM_RESIDENT_REQUIRED_RE.is_match(sent);
         let clearance_req = sent.contains("clearance") && CLEARANCE_REQUIRED_RE.is_match(sent);
         let high_clearance = HIGH_CLEARANCE_RE.is_match(sent);
@@ -264,6 +269,9 @@ mod tests {
             ("All applicants must be a U.S. citizen or national of the U.S., an alien lawfully admitted for permanent residence, or an alien authorized to work in the U.S. for this employer.", Unknown),
             ("Must be a U.S. citizen or a foreign national authorized to work in the U.S.", Unknown),
             ("Applicants must be U.S. citizens and authorized to work in the U.S.", Required),
+            ("U.S. persons, including U.S. citizens, U.S. nationals, lawful permanent residents, refugees, and asylees, generally may access these items without U.S. government authorization.", Unknown),
+            ("This position is limited to U.S. persons as defined by ITAR.", Required),
+            ("Candidates must be a U.S. person (citizen or green card holder).", Required),
         ];
         for (t, want) in cases {
             assert_eq!(citizenship(&Input::from_text(t)).value, want, "{t}");
