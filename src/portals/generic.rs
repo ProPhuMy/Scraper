@@ -7,9 +7,19 @@ pub fn parse(html: &str) -> Fetched {
     let text = crate::text::html_to_text(html);
     let count = text.chars().count();
     let n = crate::text::normalize(&text);
+    let jsonld = json_ld_description(html);
+
+    if let Some(desc) = &jsonld {
+        if desc.chars().count() > count {
+            return Fetched::Page(PortalPage {
+                description: crate::text::truncate_chars(desc, 50_000),
+                questions: Vec::new(),
+            });
+        }
+    }
 
     if count < 500 {
-        if let Some(desc) = json_ld_description(html) {
+        if let Some(desc) = jsonld {
             return Fetched::Page(PortalPage {
                 description: desc,
                 questions: Vec::new(),
@@ -23,7 +33,7 @@ pub fn parse(html: &str) -> Fetched {
             || n.contains("requires javascript")
             || n.contains("javascript is disabled"))
     {
-        if let Some(desc) = json_ld_description(html) {
+        if let Some(desc) = jsonld {
             return Fetched::Page(PortalPage {
                 description: desc,
                 questions: Vec::new(),
@@ -279,5 +289,42 @@ mod tests {
             json_ld_description(html).as_deref(),
             Some("Only description here")
         );
+    }
+
+    #[test]
+    fn pinpoint_jsonld_longer_wins() {
+        let html = include_str!("../../tests/fixtures/pinpoint_idt.html");
+        match parse(html) {
+            Fetched::Page(page) => {
+                assert!(page.description.contains(
+                    "U.S. Citizenship with ability to obtain and maintain a Secret U.S. Security Clearance."
+                ));
+                assert!(page.description.contains("AI Software Engineer Intern"));
+                assert!(page.questions.is_empty());
+                let facts = crate::extract::extract("AI Software Engineer Intern", &page, 2027);
+                assert_eq!(facts.citizenship.value, crate::model::Citizenship::Required);
+            }
+            other => panic!("expected Fetched::Page, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn visible_longer_keeps_visible() {
+        let visible_body = format!(
+            "VISIBLE-MARKER {}",
+            "We build reliable software systems for customers. ".repeat(45)
+        );
+        assert!(visible_body.chars().count() >= 2000);
+        let html = format!(
+            r#"<html><head><script type="application/ld+json">{{"@type": "JobPosting", "title": "T", "description": "<p>JSONLD-MARKER short job description that is roughly one hundred characters long in total here.</p>"}}</script></head><body><p>{visible_body}</p></body></html>"#
+        );
+        match parse(&html) {
+            Fetched::Page(page) => {
+                assert!(page.description.contains("VISIBLE-MARKER"));
+                assert!(!page.description.contains("JSONLD-MARKER"));
+                assert!(page.questions.is_empty());
+            }
+            other => panic!("expected Fetched::Page, got {other:?}"),
+        }
     }
 }
