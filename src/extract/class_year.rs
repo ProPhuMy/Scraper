@@ -113,6 +113,29 @@ static OTHER_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bfreshm[ea]n\w*|\bsophomore\w*|\bgraduat|class of").expect("valid regex")
 });
 
+static HS_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bhigh[- ]school\b").expect("valid regex")
+});
+
+static HS_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(intended for|open to|open only to|only open to|only for|limited to|restricted to|reserved for|must be(?: a)?|are you a|you are a|currently enrolled in)\s+(?:(?:current|currently enrolled|rising|exceptional)\s+)?high[- ]school\b|\bhigh[- ]school\s+(?:students?|seniors?|juniors?)\s+only\b")
+        .expect("valid regex")
+});
+
+static HS_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\(high[- ]school\)|\bhigh[- ]school\s+(?:interns?|internship|students?|trainee)\b")
+        .expect("valid regex")
+});
+
+static HS_COLLEGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(college|university|undergrad\w*|post-?secondary|bachelor\w*|recent graduates?|graduate students?)\b")
+        .expect("valid regex")
+});
+
+fn high_school_only(text: &str) -> bool {
+    HS_ONLY_RE.is_match(text) && !HS_COLLEGE_RE.is_match(text)
+}
+
 fn rising_standing_year(target: &str, season_year: u16) -> Option<u16> {
     let lower = target.to_lowercase();
     if lower.starts_with("sophomore") {
@@ -333,6 +356,22 @@ fn parse_grad_years(text: &str, season_year: u16) -> BTreeSet<u16> {
 }
 
 pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
+    // 0. High-school-only (title, then description sentences)
+    if HS_TITLE_RE.is_match(&inp.title) && !HS_COLLEGE_RE.is_match(&inp.title) {
+        return Fact {
+            value: ClassYears::HighSchool,
+            evidence: ev(Source::Title, &inp.title),
+        };
+    }
+    for sent in &inp.sentences {
+        if high_school_only(sent) {
+            return Fact {
+                value: ClassYears::HighSchool,
+                evidence: ev(Source::Description, sent),
+            };
+        }
+    }
+
     // 1. Form questions
     for q in &inp.questions {
         if FORM_QUESTION_LABEL_RE.is_match(&q.label) {
@@ -386,7 +425,7 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
     let mut first_preferred_ev = None;
     for sent in &inp.sentences {
         let mut sent_years = BTreeSet::new();
-        if GRAD_SENTENCE_TRIGGER_RE.is_match(sent) {
+        if GRAD_SENTENCE_TRIGGER_RE.is_match(sent) && !HS_MENTION_RE.is_match(sent) {
             sent_years.extend(parse_grad_years(sent, season_year));
         }
         sent_years.extend(extract_standing_years(sent, season_year, true));
@@ -635,5 +674,93 @@ mod tests {
         let f = class_years(&Input::new("Data Analytics Intern", &page), 2027);
         assert_eq!(f.value, ClassYears::Any);
         assert_eq!(f.evidence.unwrap().source, Source::Form);
+    }
+
+    #[test]
+    fn high_school_only_triggers() {
+        for t in [
+            "This role is intended for current high school students graduating in 2027 or later.",
+            "Are you a high school student graduating in June 2027?",
+            "Currently enrolled in high school (senior year) and on track to graduate by June 2027",
+            "Applicants must be a high school student at the time of the internship.",
+            "Open to high school seniors only.",
+        ] {
+            assert_eq!(cy(t), ClassYears::HighSchool, "{t}");
+        }
+    }
+
+    #[test]
+    fn high_school_mentions_do_not_trigger() {
+        for t in [
+            "High school diploma or equivalent required.",
+            "- High School Students",
+            "At least one year out of high school and currently enrolled in or accepted into a postsecondary education or training program (college, apprenticeship, boot camp, etc.).",
+            "When did you graduate from High School?",
+            "Must be academically enrolled in a high school, community college, or university and pursuing a program or course of study",
+            "High School student: Regularly enrolled in a high school or participating in a home-schooling program",
+            "US high school students want financial education at school",
+            "Programs range from high school completion to bachelor's degrees, including English Language Learning and short-form certificates.",
+            "This is a small, selective internship for exceptional high school students and recent graduates.",
+            "Interns will design curriculum for high school students using only Python and Scratch.",
+            "Must be comfortable working with high school students.",
+            "We are looking for interns to mentor high school students.",
+            "Interns will run a mentoring program for current high school students.",
+            "Not only high school students - all applicants are welcome.",
+        ] {
+            assert_ne!(cy(t), ClassYears::HighSchool, "{t}");
+        }
+    }
+
+    #[test]
+    fn high_school_grad_years_are_not_college_years() {
+        // HS year number must not become a college grad year
+        assert!(!matches!(
+            cy("Applicants must have graduated high school in 2026."),
+            ClassYears::Grad(_)
+        ));
+        // standing words in a HS sentence still count
+        assert_eq!(
+            cy("Completed at least one year of full-time coursework post high school graduation at the time of application (obtained sophomore standing)."),
+            set(&[2029])
+        );
+    }
+
+    #[test]
+    fn high_school_title_triggers() {
+        let p = PortalPage {
+            description: String::new(),
+            questions: vec![],
+        };
+        let f = class_years(
+            &Input::new("AI Prompt Engineering Trainee (High School) - Summer 2027", &p),
+            2027,
+        );
+        assert_eq!(f.value, ClassYears::HighSchool);
+        assert_eq!(f.evidence.unwrap().source, Source::Title);
+        let f = class_years(&Input::new("High School or College Intern", &p), 2027);
+        assert_ne!(f.value, ClassYears::HighSchool);
+        let f = class_years(&Input::new("High School Outreach Intern", &p), 2027);
+        assert_ne!(f.value, ClassYears::HighSchool);
+        let f = class_years(
+            &Input::new("High School Internship, Software Engineering (Summer 2027)", &p),
+            2027,
+        );
+        assert_eq!(f.value, ClassYears::HighSchool);
+    }
+
+    #[test]
+    fn high_school_beats_form_and_explicit_any() {
+        let p = PortalPage {
+            description: "Open to students of all class years. This role is intended for current high school students graduating in 2027 or later.".into(),
+            questions: vec![FormQuestion {
+                label: "What is your anticipated graduation year?".into(),
+                options: ["2027", "2028", "2029", "2030", "Other"]
+                    .map(String::from)
+                    .to_vec(),
+            }],
+        };
+        let f = class_years(&Input::new("Software Intern", &p), 2027);
+        assert_eq!(f.value, ClassYears::HighSchool);
+        assert_eq!(f.evidence.unwrap().source, Source::Description);
     }
 }

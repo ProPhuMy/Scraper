@@ -1180,7 +1180,7 @@ pub fn fact_changes(before: &Facts, after: &Facts) -> Vec<(String, String)> {
             ClassYears::Grad(years) => {
                 changes.push(("class_years".to_string(), format_class_years(years)));
             }
-            ClassYears::Unknown => {}
+            ClassYears::HighSchool | ClassYears::Unknown => {}
         }
     }
 

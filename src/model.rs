@@ -96,6 +96,7 @@ pub struct Evidence {
 #[serde(tag = "kind", content = "years", rename_all = "snake_case")]
 pub enum ClassYears {
     Grad(BTreeSet<u16>),
+    HighSchool,
     Any,
     Unknown,
 }
@@ -506,5 +507,49 @@ mod tests {
         };
 
         assert_eq!(rules.overlay(&llm).citizenship.value, Citizenship::NotMentioned);
+    }
+
+    #[test]
+    fn class_years_high_school_and_legacy_grad_serde() {
+        let json = serde_json::to_string(&ClassYears::HighSchool).unwrap();
+        assert_eq!(json, r#"{"kind":"high_school"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClassYears>(&json).unwrap(),
+            ClassYears::HighSchool
+        );
+
+        let legacy: ClassYears = serde_json::from_str(r#"{"kind":"grad","years":[2029]}"#).unwrap();
+        assert_eq!(legacy, ClassYears::Grad([2029].into_iter().collect()));
+        assert_eq!(
+            serde_json::from_str::<ClassYears>(r#"{"kind":"any"}"#).unwrap(),
+            ClassYears::Any
+        );
+        assert_eq!(
+            serde_json::from_str::<ClassYears>(r#"{"kind":"unknown"}"#).unwrap(),
+            ClassYears::Unknown
+        );
+    }
+
+    #[test]
+    fn overlay_never_overrides_rules_high_school() {
+        let mut rules = Facts::unknown();
+        rules.class_years = Fact {
+            value: ClassYears::HighSchool,
+            evidence: Some(Evidence {
+                source: Source::Description,
+                snippet: "this role is intended for current high school students".to_string(),
+            }),
+        };
+
+        let mut llm = Facts::unknown();
+        llm.class_years = Fact {
+            value: ClassYears::Any,
+            evidence: Some(Evidence {
+                source: Source::Llm,
+                snippet: "all students".to_string(),
+            }),
+        };
+
+        assert_eq!(rules.overlay(&llm).class_years, rules.class_years);
     }
 }

@@ -110,6 +110,7 @@ pub fn judge(
     // year_confirmed = Grad(set) containing g, or Any with evidence.is_some()
     let year_confirmed = match &facts.class_years.value {
         ClassYears::Grad(set) => set.contains(&g),
+        ClassYears::HighSchool => false,
         ClassYears::Any => facts.class_years.evidence.is_some(),
         ClassYears::Unknown => false,
     };
@@ -141,6 +142,21 @@ pub fn judge(
         return Judgement {
             verdict: Verdict::No,
             reason: format!(r#"no sponsorship: "{snippet}""#),
+            year_confirmed,
+        };
+    }
+
+    // - class_years HighSchool -> high school students only: "{snippet}"
+    if matches!(facts.class_years.value, ClassYears::HighSchool) {
+        let snippet = facts
+            .class_years
+            .evidence
+            .as_ref()
+            .map(|e| e.snippet.as_str())
+            .unwrap_or("");
+        return Judgement {
+            verdict: Verdict::No,
+            reason: format!(r#"high school students only: "{snippet}""#),
             year_confirmed,
         };
     }
@@ -1602,5 +1618,24 @@ mod tests {
 
         assert_eq!(json_val2["form_checked"], false);
         assert!(json_val2["note"].is_null());
+    }
+
+    #[test]
+    fn high_school_is_no() {
+        let mut f = clean();
+        f.class_years = Fact {
+            value: ClassYears::HighSchool,
+            evidence: Some(Evidence {
+                source: Source::Description,
+                snippet: "this role is intended for current high school students".to_string(),
+            }),
+        };
+        let j = judge(Status::RulesDone, Some(&f), &profile(), 2027);
+        assert_eq!(j.verdict, Verdict::No);
+        assert_eq!(
+            j.reason,
+            r#"high school students only: "this role is intended for current high school students""#
+        );
+        assert!(!j.year_confirmed);
     }
 }
