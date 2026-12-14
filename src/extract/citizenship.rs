@@ -51,6 +51,10 @@ static CITIZENSHIP_KEYWORDS_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+pub(crate) static ITAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bitar\b").expect("valid regex")
+});
+
 static HEDGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(may need to|may require|might require|could require|any citizenship)\b")
         .expect("valid regex")
@@ -196,7 +200,7 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         let alt = has_non_citizen_alternative(sent);
         let hedge = is_hedge_unknown(sent);
         let clearance_pref = sent.contains("clearance") && CLEARANCE_UNKNOWN_RE.is_match(sent);
-        let bare_export = (sent.contains("itar") || sent.contains("export control"))
+        let bare_export = (ITAR_RE.is_match(sent) || sent.contains("export control"))
             && !sent.contains("us person")
             && !sent.contains("citizen");
 
@@ -353,5 +357,24 @@ I attest with my signature below that I have given to Pareto true and complete i
             }],
         };
         assert_eq!(citizenship(&Input::new("t", &page)).value, Citizenship::Required);
+    }
+
+    #[test]
+    fn military_is_not_itar() {
+        assert_eq!(
+            citizenship(&Input::from_text("- Military careers")).value,
+            Citizenship::NotMentioned
+        );
+        assert_eq!(
+            citizenship(&Input::from_text(
+                "Veterans, military spouses, and people with disabilities are encouraged to apply."
+            ))
+            .value,
+            Citizenship::NotMentioned
+        );
+        assert_eq!(
+            citizenship(&Input::from_text("This position is subject to ITAR regulations.")).value,
+            Citizenship::Unknown
+        );
     }
 }

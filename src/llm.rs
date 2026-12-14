@@ -211,7 +211,7 @@ pub fn blocking_evidence_ok(fact: &str, value: &str, evidence: &str) -> bool {
                     || norm.contains("u.s. person")
                     || norm.contains("permanent resident")
                     || norm.contains("green card")
-                    || norm.contains("itar")
+                    || crate::extract::citizenship::ITAR_RE.is_match(&norm)
                     || norm.contains("export");
                 if !has_keyword {
                     return false;
@@ -508,7 +508,7 @@ pub fn focus_excerpt(description: &str, unknown: &[&str]) -> String {
             && (norm.contains("citizen")
                 || norm.contains("clearance")
                 || norm.contains("us person")
-                || norm.contains("itar")
+                || crate::extract::citizenship::ITAR_RE.is_match(&norm)
                 || norm.contains("export")
                 || norm.contains("permanent resident")
                 || norm.contains("green card"))
@@ -1875,5 +1875,19 @@ mod tests {
         );
         let f_cy = parse_answer(&ans_cy, &Facts::unknown(), "Analyst Intern", &page_cy).unwrap();
         assert_eq!(f_cy.class_years.value, ClassYears::Unknown);
+    }
+
+    #[test]
+    fn military_is_not_itar_evidence() {
+        assert!(!blocking_evidence_ok(
+            "citizenship",
+            "required",
+            "- Military careers"
+        ));
+        assert!(blocking_evidence_ok(
+            "citizenship",
+            "required",
+            "Must comply with ITAR; only US persons."
+        ));
     }
 }
