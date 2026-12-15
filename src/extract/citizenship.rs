@@ -14,6 +14,19 @@ static CLEARANCE_NONE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+static CLEARANCE_TYPE_REQUIRED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bclearance type\s*:\s*(top secret|ts/sci|ts|secret|confidential)\b")
+        .expect("valid regex")
+});
+
+static CLEARANCE_START_NO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bclearance required for start\s*:\s*no\b").expect("valid regex")
+});
+
+static CLEARANCE_TYPE_NONE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bclearance type\s*:\s*(none|not applicable|n/a)\b").expect("valid regex")
+});
+
 static US_CITIZEN_REQUIRED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(us citizens?|us citizenship)\b.*?\b(required|must)\b|\b(required|must)\b.*?\b(us citizens?|us citizenship)\b|\b(open\s+)?only\s+(to\s+)?(us\s+)?citizens?\b|\b(us\s+)?citizens?\s+only\b")
         .expect("valid regex")
@@ -73,6 +86,10 @@ static FORM_REQUIREMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(must|required|requires|require|only|limited to)\b").expect("valid regex")
 });
 
+fn strip_clearance_start_no(text: &str) -> std::borrow::Cow<'_, str> {
+    CLEARANCE_START_NO_RE.replace_all(text, " ")
+}
+
 fn is_citizenship_negated(text: &str) -> bool {
     CITIZENSHIP_NEGATION_RE.is_match(text) || CLEARANCE_NONE_RE.is_match(text)
 }
@@ -100,10 +117,25 @@ fn is_hedge_unknown(text: &str) -> bool {
 }
 
 pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
-    // 1. Not required first. Clearance or citizenship negated -> NotMentioned, with evidence.
+    // 1. Explicit clearance type header requiring a clearance wins over any negation or hedge.
     for sent in &inp.sentences {
-        let mentions_topic = sent.contains("clearance") || sent.contains("citizen");
-        if mentions_topic && is_citizenship_negated(sent) {
+        if CLEARANCE_TYPE_REQUIRED_RE.is_match(sent) {
+            return Fact {
+                value: Citizenship::Required,
+                evidence: ev(Source::Description, sent),
+            };
+        }
+    }
+
+    // 2. Not required. Clearance or citizenship negated -> NotMentioned, with evidence.
+    // "clearance required for start: no" (R2) is stripped, and "clearance type: none|n/a|not applicable" (R3) is deferred until after Required.
+    for sent in &inp.sentences {
+        if CLEARANCE_TYPE_NONE_RE.is_match(sent) {
+            continue;
+        }
+        let cleaned = strip_clearance_start_no(sent);
+        let mentions_topic = cleaned.contains("clearance") || cleaned.contains("citizen");
+        if mentions_topic && is_citizenship_negated(&cleaned) {
             return Fact {
                 value: Citizenship::NotMentioned,
                 evidence: ev(Source::Description, sent),
@@ -111,8 +143,12 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
     }
     for q in &inp.questions {
-        let mentions_topic = q.label.contains("clearance") || q.label.contains("citizen");
-        if mentions_topic && is_citizenship_negated(&q.label) {
+        if CLEARANCE_TYPE_NONE_RE.is_match(&q.label) {
+            continue;
+        }
+        let cleaned = strip_clearance_start_no(&q.label);
+        let mentions_topic = cleaned.contains("clearance") || cleaned.contains("citizen");
+        if mentions_topic && is_citizenship_negated(&cleaned) {
             return Fact {
                 value: Citizenship::NotMentioned,
                 evidence: ev(Source::Form, &q.label),
@@ -120,27 +156,28 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
     }
 
-    // 2. Required:
+    // 3. Required:
     // Description:
     for sent in &inp.sentences {
-        if is_citizenship_negated(sent) {
+        let cleaned = strip_clearance_start_no(sent);
+        if is_citizenship_negated(&cleaned) {
             continue;
         }
-        if is_public_trust_unknown(sent) {
+        if is_public_trust_unknown(&cleaned) {
             continue;
         }
-        if has_non_citizen_alternative(sent) {
+        if has_non_citizen_alternative(&cleaned) {
             continue;
         }
-        if is_hedge_unknown(sent) {
+        if is_hedge_unknown(&cleaned) {
             continue;
         }
 
-        let citizen_req = !sent.contains("not only") && US_CITIZEN_REQUIRED_RE.is_match(sent);
-        let us_person = US_PERSON_RE.is_match(sent) && US_PERSON_REQUIREMENT_RE.is_match(sent);
-        let perm_res = PERM_RESIDENT_REQUIRED_RE.is_match(sent);
-        let clearance_req = sent.contains("clearance") && CLEARANCE_REQUIRED_RE.is_match(sent);
-        let high_clearance = HIGH_CLEARANCE_RE.is_match(sent);
+        let citizen_req = !cleaned.contains("not only") && US_CITIZEN_REQUIRED_RE.is_match(&cleaned);
+        let us_person = US_PERSON_RE.is_match(&cleaned) && US_PERSON_REQUIREMENT_RE.is_match(&cleaned);
+        let perm_res = PERM_RESIDENT_REQUIRED_RE.is_match(&cleaned);
+        let clearance_req = cleaned.contains("clearance") && CLEARANCE_REQUIRED_RE.is_match(&cleaned);
+        let high_clearance = HIGH_CLEARANCE_RE.is_match(&cleaned);
 
         if citizen_req || us_person || perm_res || clearance_req || high_clearance {
             return Fact {
@@ -183,7 +220,17 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
     }
 
-    // 3. Unknown:
+    // 4. "clearance type: none|n/a|not applicable" -> NotMentioned only if nothing gave Required.
+    for sent in &inp.sentences {
+        if CLEARANCE_TYPE_NONE_RE.is_match(sent) {
+            return Fact {
+                value: Citizenship::NotMentioned,
+                evidence: ev(Source::Description, sent),
+            };
+        }
+    }
+
+    // 5. Unknown:
     for q in &inp.questions {
         if is_public_trust_unknown(&q.label)
             || has_non_citizen_alternative(&q.label)
@@ -196,13 +243,14 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
     }
     for sent in &inp.sentences {
-        let public_trust = is_public_trust_unknown(sent);
-        let alt = has_non_citizen_alternative(sent);
-        let hedge = is_hedge_unknown(sent);
-        let clearance_pref = sent.contains("clearance") && CLEARANCE_UNKNOWN_RE.is_match(sent);
-        let bare_export = (ITAR_RE.is_match(sent) || sent.contains("export control"))
-            && !sent.contains("us person")
-            && !sent.contains("citizen");
+        let cleaned = strip_clearance_start_no(sent);
+        let public_trust = is_public_trust_unknown(&cleaned);
+        let alt = has_non_citizen_alternative(&cleaned);
+        let hedge = is_hedge_unknown(&cleaned);
+        let clearance_pref = cleaned.contains("clearance") && CLEARANCE_UNKNOWN_RE.is_match(&cleaned);
+        let bare_export = (ITAR_RE.is_match(&cleaned) || cleaned.contains("export control"))
+            && !cleaned.contains("us person")
+            && !cleaned.contains("citizen");
 
         if public_trust || alt || hedge || clearance_pref || bare_export {
             return Fact {
@@ -212,9 +260,10 @@ pub fn citizenship(inp: &Input) -> Fact<Citizenship> {
         }
     }
 
-    // 4. Keywords: citizen, clearance, us person, itar, export control, permanent resident, green card.
+    // 6. Keywords: citizen, clearance, us person, itar, export control, permanent resident, green card.
     for sent in &inp.sentences {
-        if CITIZENSHIP_KEYWORDS_RE.is_match(sent) {
+        let cleaned = strip_clearance_start_no(sent);
+        if CITIZENSHIP_KEYWORDS_RE.is_match(&cleaned) {
             return Fact {
                 value: Citizenship::Unknown,
                 evidence: ev(Source::Description, sent),
@@ -376,5 +425,69 @@ I attest with my signature below that I have given to Pareto true and complete i
             citizenship(&Input::from_text("This position is subject to ITAR regulations.")).value,
             Citizenship::Unknown
         );
+    }
+
+    #[test]
+    fn northrop_clearance_header() {
+        let f1 = citizenship(&Input::from_text(
+            "clearance required for start: no\nclearance type: secret\ntravel: no",
+        ));
+        assert_eq!(f1.value, Citizenship::Required);
+        assert!(f1
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.snippet.contains("clearance type: secret")));
+
+        let cases = [
+            (
+                "CLEARANCE REQUIRED FOR START: Yes\nCLEARANCE TYPE: Top Secret\nTRAVEL: No",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: None\nTRAVEL: Yes, 10% of the Time",
+                Citizenship::NotMentioned,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: Yes\nCLEARANCE TYPE: None\n- An active Secret clearance required to start",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: None\n- Be able to obtain and maintain a U.S. Government security clearance (U.S. Citizenship is required).",
+                Citizenship::Required,
+            ),
+            ("Clearance: None", Citizenship::NotMentioned),
+            (
+                "No security clearance is required for this role.",
+                Citizenship::NotMentioned,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: Top Secret/SCI\nThis position may require travel.",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: TS/SCI",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: TS",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: Confidential",
+                Citizenship::Required,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: N/A",
+                Citizenship::NotMentioned,
+            ),
+            (
+                "CLEARANCE REQUIRED FOR START: No\nCLEARANCE TYPE: Not Applicable",
+                Citizenship::NotMentioned,
+            ),
+        ];
+
+        for (t, want) in cases {
+            assert_eq!(citizenship(&Input::from_text(t)).value, want, "{t}");
+        }
     }
 }
