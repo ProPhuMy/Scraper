@@ -45,6 +45,19 @@ static SENIOR_BARE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bseniors?\b").expect("valid regex")
 });
 
+static SINGULAR_STANDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(junior|senior)\b").expect("valid regex")
+});
+
+static WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\w+").expect("valid regex")
+});
+
+static ROLE_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:developers?|engineers?|leaders?|leadership|design|management|managers?|staff|executives?|directors?|analysts?|scientists?|consultants?|associates?|vice|team|colleagues|professionals?|partners?|mentors?|members?|employees?|roles?|positions?|citizens?)$")
+        .expect("valid regex")
+});
+
 static FIRST_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:first|1st)[- ]year\b").expect("valid regex")
 });
@@ -102,7 +115,7 @@ static TITLE_PROGRAM_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PREFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(preferred|preference|preferably|ideally|a plus|desired|nice to have|typically|usually|generally|encouraged)\b").expect("valid regex")
+    Regex::new(r"\b(preferred|preference|preferably|ideal|ideally|a plus|desired|nice to have|typically|usually|generally|encouraged|equivalent\s+(?:\w+\s+)?experience)\b").expect("valid regex")
 });
 
 static EXCLUSION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -182,6 +195,13 @@ fn has_class_year_keyword(text: &str) -> bool {
     false
 }
 
+fn followed_by_role_word(after: &str) -> bool {
+    WORD_RE
+        .find_iter(after)
+        .take(3)
+        .any(|m| ROLE_WORD_RE.is_match(m.as_str()))
+}
+
 fn extract_standing_years(text: &str, season_year: u16, is_sentence: bool) -> BTreeSet<u16> {
     let mut years = BTreeSet::new();
     let mut bytes = text.as_bytes().to_vec();
@@ -226,6 +246,7 @@ fn extract_standing_years(text: &str, season_year: u16, is_sentence: bool) -> BT
     }
 
     let has_student_ctx = has_student_context(text);
+    let has_academic_ctx = ACADEMIC_CONTEXT_RE.is_match(text);
 
     // 4. Junior(s)
     if is_sentence {
@@ -247,8 +268,28 @@ fn extract_standing_years(text: &str, season_year: u16, is_sentence: bool) -> BT
         years.insert(season_year + 1);
     }
 
+    // 5b. Singular junior/senior in academic sentences when not followed by a role word
+    if is_sentence && has_academic_ctx {
+        for cap in SINGULAR_STANDING_RE.captures_iter(&masked) {
+            let m = cap.get(0).expect("group 0 exists");
+            if followed_by_role_word(&masked[m.end()..]) {
+                continue;
+            }
+            match m.as_str() {
+                "junior" => {
+                    years.insert(season_year + 1);
+                }
+                "senior" => {
+                    years.insert(season_year);
+                    years.insert(season_year + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
     // 6. Nth-year
-    let has_academic_context = !is_sentence || ACADEMIC_CONTEXT_RE.is_match(text);
+    let has_academic_context = !is_sentence || has_academic_ctx;
     if has_academic_context {
         if FIRST_YEAR_RE.is_match(&masked) {
             years.insert(season_year + 3);
@@ -762,5 +803,95 @@ mod tests {
         let f = class_years(&Input::new("Software Intern", &p), 2027);
         assert_eq!(f.value, ClassYears::HighSchool);
         assert_eq!(f.evidence.unwrap().source, Source::Description);
+    }
+
+    #[test]
+    fn singular_standing_counts() {
+        assert_eq!(
+            cy("- Current or entering Junior or Senior in a qualified college or university, obtaining a Bachelor's Degree in Management Information Systems, Computer Science, Computer Engineering or Electrical Engineering."),
+            set(&[2027, 2028])
+        );
+        assert_eq!(
+            cy("You must be a Junior or Senior in college pursuing an Engineering degree."),
+            set(&[2027, 2028])
+        );
+        assert_eq!(
+            cy("- Current Junior or Senior pursuing a Bachelor's degree in Computer Science, Computer Engineering, or a related field"),
+            set(&[2027, 2028])
+        );
+        assert_eq!(
+            cy("- Current junior undergraduate student at an accredited four-year institution"),
+            set(&[2028])
+        );
+        assert_eq!(
+            cy("- Currently enrolled full time Junior and receiving credit toward a bachelor's degree at an accredited college or university"),
+            set(&[2028])
+        );
+        assert_eq!(
+            cy("- Current enrollment as a senior in a four-year college or university program, or enrollment in a post-graduate program, in information technology"),
+            set(&[2027, 2028])
+        );
+        assert_eq!(
+            cy("- This full-time, 12-week internship is open to Junior-status college students only."),
+            set(&[2028])
+        );
+        assert_eq!(
+            cy("- Sophomore, Junior or Senior currently pursuing bachelor's degree in computer science or relevant technical field"),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("Must be a rising senior in college."),
+            set(&[2028])
+        );
+        assert_eq!(
+            cy("Open to juniors, and students work with senior engineers in college."),
+            set(&[2028])
+        );
+    }
+
+    #[test]
+    fn role_senior_is_not_standing() {
+        for t in [
+            "Throughout our 10-week program, students work closely with supportive senior developers on individual projects.",
+            "- Hands-on project experience through senior design, student clubs/teams, prior internships, or personal projects.",
+            "- Leadership That Knows Your Name - Senior leaders are invested in our Co-ops and Interns' growth and regularly engage with students throughout their assignment.",
+            "The data and reports produced will inform decision-making and reporting to senior leadership within the Career Center and university.",
+            "Students will collaborate with junior and senior engineers across the company.",
+            "Each student is paired with a senior software engineer mentor.",
+        ] {
+            assert!(!matches!(cy(t), ClassYears::Grad(_)), "{t}");
+        }
+
+        let empty_page = PortalPage {
+            description: String::new(),
+            questions: vec![],
+        };
+        assert!(!matches!(
+            class_years(&Input::new("Senior Data Scientist Intern", &empty_page), 2027).value,
+            ClassYears::Grad(_)
+        ));
+    }
+
+    #[test]
+    fn singular_standing_preferred_stays_unknown() {
+        assert_eq!(
+            cy("- Currently enrolled in a Bachelor's degree program in Computer Science, Software Engineering, Computer Engineering, or a related technical field (Junior/Senior level preferred)."),
+            ClassYears::Unknown
+        );
+    }
+
+    #[test]
+    fn soft_standing_wording_is_unknown() {
+        for t in [
+            "The ideal candidate is a junior, senior, or master's student with hands-on experience developing complex web applications.",
+            "An ideal intern candidate is a senior, or MS-level college student with practical project and/or industry experience developing mobile applications on Android.",
+            "- You're enrolled full time in computer science, computer engineering, or a related field as a rising undergraduate senior or a master's student, or you have equivalent experience.",
+        ] {
+            assert_eq!(cy(t), ClassYears::Unknown, "{t}");
+        }
+        assert_eq!(
+            cy("- Junior, senior, or MS-level student with meaningful project or internship experience developing modern web applications."),
+            set(&[2027, 2028])
+        );
     }
 }
