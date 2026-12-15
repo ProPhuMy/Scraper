@@ -145,8 +145,30 @@ static HS_COLLEGE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+static HS_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bhigh[- ]school\s+(?:graduate|graduates|diploma|degree|education|equivalen\w*|completion|gpa)\b")
+        .expect("valid regex")
+});
+
+static COMPLETED_LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:at least|a minimum of|minimum of|minimum|completed?|completion of|finished)\b")
+        .expect("valid regex")
+});
+
+static COMPLETED_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^.{0,30}?\b(\d|one|two|three|four)\+?\s+(?:full[- ]time\s+)?(years?|semesters?|quarters?)\b")
+        .expect("valid regex")
+});
+
+static COMPLETED_EDU_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^.{0,60}?\b(?:college|university|undergrad\w*|coursework|education|study|studies|school|toward|towards|degree|bachelor\w*)\b")
+        .expect("valid regex")
+});
+
 fn high_school_only(text: &str) -> bool {
-    HS_ONLY_RE.is_match(text) && !HS_COLLEGE_RE.is_match(text)
+    HS_ONLY_RE.is_match(text)
+        && !HS_COLLEGE_RE.is_match(text)
+        && !HS_CREDENTIAL_RE.is_match(text)
 }
 
 fn rising_standing_year(target: &str, season_year: u16) -> Option<u16> {
@@ -396,6 +418,60 @@ fn parse_grad_years(text: &str, season_year: u16) -> BTreeSet<u16> {
     years
 }
 
+fn completed_years(sent: &str, season_year: u16) -> BTreeSet<u16> {
+    let mut years = BTreeSet::new();
+    if HS_MENTION_RE.is_match(sent)
+        || sent.contains("remaining")
+        || sent.contains("left")
+        || sent.contains("experience")
+    {
+        return years;
+    }
+
+    for lead in COMPLETED_LEAD_RE.find_iter(sent) {
+        let after_lead = &sent[lead.end()..];
+        let Some(cap) = COMPLETED_COUNT_RE.captures(after_lead) else {
+            continue;
+        };
+        let unit_match = cap.get(0).expect("group 0 exists");
+        let after_unit = &after_lead[unit_match.end()..];
+        if !COMPLETED_EDU_RE.is_match(after_unit) {
+            continue;
+        }
+
+        let count_str = cap.get(1).expect("group 1 exists").as_str();
+        let count: u16 = match count_str {
+            "one" => 1,
+            "two" => 2,
+            "three" => 3,
+            "four" => 4,
+            _ => match count_str.parse::<u16>() {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+        };
+
+        let unit = cap.get(2).expect("group 2 exists").as_str();
+        let n = if unit.starts_with("year") {
+            count
+        } else if unit.starts_with("semester") {
+            count.div_ceil(2)
+        } else if unit.starts_with("quarter") {
+            count.div_ceil(3)
+        } else {
+            continue;
+        };
+
+        if (1..=4).contains(&n) {
+            for yr in season_year..=season_year.saturating_add(4 - n) {
+                years.insert(yr);
+            }
+        }
+    }
+
+    years
+}
+
 pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
     // 0. High-school-only (title, then description sentences)
     if HS_TITLE_RE.is_match(&inp.title) && !HS_COLLEGE_RE.is_match(&inp.title) {
@@ -470,6 +546,7 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
             sent_years.extend(parse_grad_years(sent, season_year));
         }
         sent_years.extend(extract_standing_years(sent, season_year, true));
+        sent_years.extend(completed_years(sent, season_year));
         if !sent_years.is_empty() {
             if PREFERENCE_RE.is_match(sent) || EXCLUSION_RE.is_match(sent) {
                 if first_preferred_ev.is_none() {
@@ -747,6 +824,8 @@ mod tests {
             "We are looking for interns to mentor high school students.",
             "Interns will run a mentoring program for current high school students.",
             "Not only high school students - all applicants are welcome.",
+            "- Applicant must be a high school graduate and at least 18 years old by January 1, 2027.",
+            "Applicants must be a high school graduate or GED holder.",
         ] {
             assert_ne!(cy(t), ClassYears::HighSchool, "{t}");
         }
@@ -893,5 +972,54 @@ mod tests {
             cy("- Junior, senior, or MS-level student with meaningful project or internship experience developing modern web applications."),
             set(&[2027, 2028])
         );
+    }
+
+    #[test]
+    fn completed_years_of_college() {
+        assert_eq!(
+            cy("- At least 2+ years of college education."),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("- Requires current enrollment in an accredited college or university with completion of at least two years toward a degree in Software Engineering, Computer Science"),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("- Minimum of 2 years of undergraduate work completed by the start of the Internship/Co-op"),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("- Bachelor's degree candidates should have completed at least three years of study."),
+            set(&[2027, 2028])
+        );
+        assert_eq!(
+            cy("- Completed 2 years of undergraduate coursework"),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("- Minimum of two years toward a Bachelor's degree (B.S.) in Computer Science, Computer Engineering, Electrical Engineering or a related field."),
+            set(&[2027, 2028, 2029])
+        );
+        assert_eq!(
+            cy("- Completed at least one year of college-level coursework in software development, programming, or computer science."),
+            set(&[2027, 2028, 2029, 2030])
+        );
+        assert_eq!(
+            cy("- Must have completed a minimum of three semesters of college coursework."),
+            set(&[2027, 2028, 2029])
+        );
+    }
+
+    #[test]
+    fn completed_years_not_requirements() {
+        for t in [
+            "Applicants should have a minimum of one quarter/semester/trimester remaining in their studies after their internship concludes.",
+            "- Currently enrolled in an undergraduate program and have at least one semester or quarter of school remaining after the internship.",
+            "- At least 1 year of university education, or equivalent work experience.",
+            "- 2+ years of professional software development experience",
+            "Education & Experience: Current student in a 2- or 4-year degree program in Computer Science",
+        ] {
+            assert!(!matches!(cy(t), ClassYears::Grad(_)), "{t}");
+        }
     }
 }
