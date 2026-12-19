@@ -481,7 +481,9 @@ impl LlmClient {
         profile: &Profile,
         season_year: u16,
     ) -> anyhow::Result<AuditOutcome> {
-        let (sys, user) = build_audit_messages(title, page, profile, season_year);
+        let Some((sys, user)) = build_audit_messages(title, page, profile, season_year) else {
+            return Ok(AuditOutcome::Requirements(Vec::new()));
+        };
         match self.chat_completion(&sys, &user).await? {
             ChatOutcome::QuotaExhausted(d) => Ok(AuditOutcome::QuotaExhausted(d)),
             ChatOutcome::Content(content) => {
@@ -664,45 +666,118 @@ pub fn build_messages(
     (sys, user)
 }
 
+const AUDIT_KEYWORDS: &[&str] = &[
+    "degree",
+    "bachelor",
+    "master",
+    "phd",
+    "ph.d",
+    "doctor",
+    "undergrad",
+    "graduat",
+    "student",
+    "enrolled",
+    "enrollment",
+    "pursuing",
+    "freshm",
+    "sophomore",
+    "junior",
+    "senior",
+    "class of",
+    "year of",
+    "years of",
+    "semester",
+    "quarter",
+    "college",
+    "university",
+    "school",
+    "program",
+    "academic",
+    "standing",
+    "returning",
+];
+
+fn has_education_keyword(s: &str) -> bool {
+    let norm = crate::text::normalize(s)
+        .replace("years of age", "")
+        .replace("year of age", "");
+    AUDIT_KEYWORDS.iter().any(|kw| norm.contains(kw))
+}
+
+pub fn audit_excerpt(description: &str) -> String {
+    let kept: Vec<String> = crate::text::sentences(description)
+        .into_iter()
+        .filter(|s| has_education_keyword(s))
+        .collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        truncate_chars(&kept.join("\n"), 3_000)
+    }
+}
+
 pub fn build_audit_messages(
     title: &str,
     page: &PortalPage,
     profile: &Profile,
     season_year: u16,
-) -> (String, String) {
-    let year_label = match profile.class_year {
-        1 => "first-year undergraduate",
-        2 => "second-year undergraduate",
-        3 => "third-year undergraduate",
-        4 => "fourth-year undergraduate",
-        _ => "undergraduate",
-    };
+) -> Option<(String, String)> {
+    let desc = audit_excerpt(&page.description);
+    let filtered_questions: Vec<crate::model::FormQuestion> = page
+        .questions
+        .iter()
+        .filter(|q| has_education_keyword(&q.label))
+        .cloned()
+        .collect();
+    let questions = format_questions(&filtered_questions);
+
+    if desc.is_empty() && questions.is_empty() {
+        return None;
+    }
+
     let grad_year = profile.grad_year(season_year);
+    let student_desc = match profile.class_year {
+        1 => format!(
+            "The student is currently a first-year (freshman) undergraduate in a 4-year bachelor's program, expected to graduate in {grad_year}. By the start of the summer {season_year} internship they will have completed 1 year of college and will be a rising sophomore."
+        ),
+        2 => format!(
+            "The student is currently a second-year (sophomore) undergraduate in a 4-year bachelor's program, expected to graduate in {grad_year}. By the start of the summer {season_year} internship they will have completed 2 years of college and will be a rising junior."
+        ),
+        3 => format!(
+            "The student is currently a third-year (junior) undergraduate in a 4-year bachelor's program, expected to graduate in {grad_year}. By the start of the summer {season_year} internship they will have completed 3 years of college and will be a rising senior."
+        ),
+        4 => format!(
+            "The student is currently a fourth-year (senior) undergraduate in a 4-year bachelor's program, expected to graduate in {grad_year}. By the start of the summer {season_year} internship they will have completed 4 years of college and will be a graduating senior."
+        ),
+        _ => format!(
+            "The student is an undergraduate in a bachelor's program, expected to graduate in {grad_year}, applying for a summer {season_year} internship."
+        ),
+    };
+
     let sys = format!(
-        "You double-check internship postings that passed initial eligibility rules. Answer ONLY with a JSON object.\n\
-         The student is a {year_label} (class year {class_year}), expected graduation {grad_year}, applying for summer {season_year}.\n\
-         List up to 5 HARD eligibility requirements in the posting that this student may not meet, using this exact schema:\n\
-         {{\"requirements\":[{{\"kind\":\"degree_level|graduation|class_standing|citizenship_or_authorization|gpa|experience|other\",\"quote\":\"exact text from the posting\",\"reason\":\"short plain phrase\"}}]}}\n\
+        "You double-check internship postings for education eligibility. Answer ONLY with a JSON object.\n\
+         {student_desc}\n\
+         List up to 3 HARD education-eligibility requirements in the posting that this student does NOT meet, using this exact schema:\n\
+         {{\"requirements\":[{{\"kind\":\"degree_level|graduation|class_standing|enrollment_other\",\"quote\":\"exact text from the posting\",\"reason\":\"short plain phrase\"}}]}}\n\
          If there are none, return {{\"requirements\":[]}}.\n\
          Rules:\n\
-         - Include ONLY hard requirements (e.g. \"must\", \"required\", \"only\", \"currently enrolled in...\", \"limited to\").\n\
-         - Do NOT include preferences (\"preferred\", \"a plus\", \"ideally\", \"nice to have\", \"or equivalent experience\").\n\
-         - Do NOT include EEO/legal boilerplate, location/on-site/hours requirements, or technical skills/tech stack.\n\
-         - Always include hard citizenship/work-authorization restrictions and hard GPA minimums when present (the student's citizenship, sponsorship, GPA, and prior-experience status are not provided).\n\
-         - Every \"quote\" MUST be an exact, verbatim substring from the posting (at least 10 characters).",
-        class_year = profile.class_year,
+         - Include ONLY hard education-eligibility requirements this student does NOT meet: required degree level (e.g. Master's/PhD only), graduation date window, class standing, years of college completed, or enrollment requirements (e.g. must attend a specific school or program type, must be returning to school after the internship).\n\
+         - Do NOT list: work authorization, citizenship, visas, age, GPA, skills, tech stack, field of study/major, coursework, projects, experience, location, schedule, preferences, or EEO text.\n\
+         - If the student meets a requirement, do NOT list it. If unsure, do NOT list it.\n\
+         - Every \"quote\" MUST be an exact, verbatim substring from the posting (at least 10 characters)."
     );
 
-    let collapsed = collapse_whitespace(&page.description);
-    let desc = truncate_chars(&collapsed, 8_000);
-    let questions = format_questions(&page.questions);
-    let mut user = format!("Title: {title}\nDescription:\n{desc}");
+    let mut user = format!("Title: {title}");
+    if !desc.is_empty() {
+        user.push_str("\nDescription:\n");
+        user.push_str(&desc);
+    }
     if !questions.is_empty() {
         user.push_str("\nForm questions:\n");
         user.push_str(&questions);
     }
 
-    (sys, user)
+    Some((sys, user))
 }
 
 #[derive(serde::Deserialize)]
@@ -2079,13 +2154,19 @@ mod tests {
 
     #[test]
     fn audit_prompt_privacy_and_truncation() {
-        let long_desc = "é🦀".repeat(5_000);
+        let long_desc = format!("Must be a student {}.", "é🦀".repeat(2_000));
         let page = PortalPage {
             description: long_desc,
-            questions: vec![FormQuestion {
-                label: "Degree level?".into(),
-                options: vec!["BS".into(), "MS".into()],
-            }],
+            questions: vec![
+                FormQuestion {
+                    label: "Degree level?".into(),
+                    options: vec!["BS".into(), "MS".into()],
+                },
+                FormQuestion {
+                    label: "Will you require sponsorship?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                },
+            ],
         };
         let p1 = Profile {
             class_year: 1,
@@ -2102,16 +2183,48 @@ mod tests {
             has_prior_internship: true,
         };
 
-        let (sys1, user1) = build_audit_messages("SWE Intern", &page, &p1, 2027);
-        let (sys2, user2) = build_audit_messages("SWE Intern", &page, &p2, 2027);
+        let (sys1, user1) = build_audit_messages("SWE Intern", &page, &p1, 2027).unwrap();
+        let (sys2, user2) = build_audit_messages("SWE Intern", &page, &p2, 2027).unwrap();
 
         assert_eq!(sys1, sys2);
         assert_eq!(user1, user2);
-        assert!(sys1.contains("first-year undergraduate (class year 1)"));
-        assert!(sys1.contains("expected graduation 2030"));
-        assert!(sys1.contains("applying for summer 2027"));
+        assert!(sys1.contains("rising sophomore"));
+        assert!(sys1.contains("completed 1 year"));
+        assert!(sys1.contains("expected to graduate in 2030"));
+        assert!(sys1.contains("summer 2027"));
         assert!(!sys1.contains("3.75") && !user1.contains("3.75"));
         assert!(user1.contains("- Degree level? [options: BS | MS]"));
-        assert!(user1.chars().count() < 8_200);
+        assert!(!user1.contains("Will you require sponsorship?"));
+        assert!(user1.chars().count() < 3_200);
+    }
+
+    #[test]
+    fn audit_excerpt_keeps_education_and_drops_unrelated() {
+        let desc = "Must be legally authorized to work in the United States.\n\
+                    You must be at least 18 years of age.\n\
+                    Must be currently enrolled in a Master's degree program.";
+        let ex = audit_excerpt(desc);
+        assert!(ex.contains("Must be currently enrolled in a Master's degree program"));
+        assert!(!ex.contains("Must be legally authorized to work in the United States"));
+        assert!(!ex.contains("You must be at least 18 years of age"));
+    }
+
+    #[test]
+    fn audit_skips_job_without_education_signal() {
+        let page = PortalPage {
+            description: "Must be legally authorized to work in the United States. You must be at least 18 years of age.".into(),
+            questions: vec![FormQuestion {
+                label: "Are you at least 18 years old?".into(),
+                options: vec!["Yes".into(), "No".into()],
+            }],
+        };
+        let p = Profile {
+            class_year: 1,
+            expected_graduation: None,
+            gpa: None,
+            needs_sponsorship: true,
+            has_prior_internship: false,
+        };
+        assert!(build_audit_messages("SWE Intern", &page, &p, 2027).is_none());
     }
 }

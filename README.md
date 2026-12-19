@@ -139,6 +139,7 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "<model id>"
 api_key_env = "LLM_API_KEY"   # read from the environment or a .env file
 requests_per_minute = 10
+# double_check_per_scan = 15  # max 'apply' jobs the AI double-checks per scan, default 15; 0 turns it off
 ```
 
 The LLM is only asked about facts that are still unknown. Answers must quote the posting, or they're discarded. If you hit a daily quota, `scan` stops cleanly and continues next time.

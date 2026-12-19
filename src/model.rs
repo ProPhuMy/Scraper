@@ -354,6 +354,7 @@ pub enum AuditKind {
     DegreeLevel,
     Graduation,
     ClassStanding,
+    EnrollmentOther,
     CitizenshipOrAuthorization,
     Gpa,
     Experience,

@@ -54,7 +54,7 @@ fn default_max_age_days() -> u32 {
 }
 
 fn default_double_check_per_scan() -> usize {
-    25
+    15
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(llm.api_key_env, "LLM_API_KEY");
         assert_eq!(llm.requests_per_minute, 10);
         assert_eq!(llm.max_age_days, 30);
-        assert_eq!(llm.double_check_per_scan, 25);
+        assert_eq!(llm.double_check_per_scan, 15);
     }
 
     #[test]
@@ -330,7 +330,7 @@ mod tests {
             model = "test-model"
         "#;
         let c1 = parse(toml_default).unwrap();
-        assert_eq!(c1.llm.unwrap().double_check_per_scan, 25);
+        assert_eq!(c1.llm.unwrap().double_check_per_scan, 15);
 
         let toml_zero = r#"
             [profile]

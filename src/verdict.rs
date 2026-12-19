@@ -28,27 +28,14 @@ pub struct Judgement {
     pub year_confirmed: bool,
 }
 
-static FIRST_NUMBER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"\d+(?:\.\d+)?").expect("valid regex")
-});
-
-fn first_number_in_quote(s: &str) -> Option<f32> {
-    FIRST_NUMBER_RE.find(s).and_then(|m| m.as_str().parse::<f32>().ok())
-}
-
-fn audit_req_applies(req: &AuditReq, profile: &Profile) -> bool {
-    match req.kind {
-        AuditKind::CitizenshipOrAuthorization => profile.needs_sponsorship,
-        AuditKind::Gpa => match (profile.gpa, first_number_in_quote(&req.quote)) {
-            (Some(g), Some(x)) => x > g,
-            _ => true,
-        },
-        AuditKind::Experience => !profile.has_prior_internship,
+pub(crate) fn audit_req_applies(req: &AuditReq) -> bool {
+    matches!(
+        req.kind,
         AuditKind::DegreeLevel
-        | AuditKind::Graduation
-        | AuditKind::ClassStanding
-        | AuditKind::Other => true,
-    }
+            | AuditKind::Graduation
+            | AuditKind::ClassStanding
+            | AuditKind::EnrollmentOther
+    )
 }
 
 pub fn judge_row(
@@ -69,7 +56,7 @@ pub fn judge_row(
     let j = judge(row.status, row.facts.as_ref(), profile, season_year);
     if j.verdict == Verdict::Apply {
         if let Some(ref reqs) = row.audit {
-            if let Some(req) = reqs.iter().find(|r| audit_req_applies(r, profile)) {
+            if let Some(req) = reqs.iter().find(|r| audit_req_applies(r)) {
                 return Judgement {
                     verdict: Verdict::Maybe,
                     reason: format!(r#"AI flag: {}: "{}""#, req.reason, snippet(&req.quote)),
@@ -1839,72 +1826,40 @@ mod tests {
     }
 
     #[test]
-    fn judge_row_audit_profile_filters() {
+    fn judge_row_audit_filters_to_education_kinds() {
         let mut row = make_test_row(1, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        let p = profile();
 
-        // CitizenshipOrAuthorization
-        row.audit = Some(vec![AuditReq {
-            kind: AuditKind::CitizenshipOrAuthorization,
-            quote: "Must be authorized to work without sponsorship".into(),
-            reason: "no sponsorship".into(),
-        }]);
-        let mut p = profile();
-        p.needs_sponsorship = false;
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
-        p.needs_sponsorship = true;
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
-
-        // Gpa 3.0 vs 4.0
-        row.audit = Some(vec![AuditReq {
-            kind: AuditKind::Gpa,
-            quote: "Minimum 3.0 GPA required".into(),
-            reason: "3.0 GPA".into(),
-        }]);
-        p.gpa = Some(4.0);
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
-
-        // Gpa 3.5 vs None / 3.2
-        row.audit = Some(vec![AuditReq {
-            kind: AuditKind::Gpa,
-            quote: "Minimum 3.5 GPA required".into(),
-            reason: "3.5 GPA".into(),
-        }]);
-        p.gpa = None;
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
-        p.gpa = Some(3.2);
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
-
-        // Experience
-        row.audit = Some(vec![AuditReq {
-            kind: AuditKind::Experience,
-            quote: "Prior industry internship required".into(),
-            reason: "prior internship".into(),
-        }]);
-        p.has_prior_internship = true;
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
-        p.has_prior_internship = false;
-        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
-
-        // DegreeLevel, Graduation, ClassStanding, Other always apply
         for kind in [
             AuditKind::DegreeLevel,
             AuditKind::Graduation,
             AuditKind::ClassStanding,
+            AuditKind::EnrollmentOther,
+        ] {
+            let req = AuditReq {
+                kind,
+                quote: "Some hard education requirement text".into(),
+                reason: "blocked".into(),
+            };
+            assert!(audit_req_applies(&req));
+            row.audit = Some(vec![req]);
+            assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
+        }
+
+        for kind in [
+            AuditKind::Experience,
+            AuditKind::Gpa,
+            AuditKind::CitizenshipOrAuthorization,
             AuditKind::Other,
         ] {
-            row.audit = Some(vec![AuditReq {
+            let req = AuditReq {
                 kind,
-                quote: "Some hard requirement text".into(),
-                reason: "blocked".into(),
-            }]);
-            let p_all_good = Profile {
-                class_year: 1,
-                expected_graduation: None,
-                gpa: Some(4.0),
-                needs_sponsorship: false,
-                has_prior_internship: true,
+                quote: "Some non-education requirement text".into(),
+                reason: "ignored".into(),
             };
-            assert_eq!(judge_row(&row, &p_all_good, 2027).verdict, Verdict::Maybe);
+            assert!(!audit_req_applies(&req));
+            row.audit = Some(vec![req]);
+            assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
         }
     }
 }

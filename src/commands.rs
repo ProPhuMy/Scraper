@@ -642,7 +642,10 @@ pub async fn scan_with(
                             flag: None,
                         });
                     } else {
-                        let flag = reqs.first().map(|r| r.reason.clone());
+                        let flag = reqs
+                            .iter()
+                            .find(|r| crate::verdict::audit_req_applies(r))
+                            .map(|r| r.reason.clone());
                         report(Progress::AuditChecked {
                             done: audit_done,
                             total: audit_total,
