@@ -215,8 +215,8 @@ pub fn judge(
         reasons.push("asks about sponsorship".to_string());
     }
 
-    // - gpa Asked -> asks for GPA
-    if matches!(facts.gpa.value, Gpa::Asked) {
+    // - gpa Asked with no profile GPA -> asks for GPA
+    if profile.gpa.is_none() && matches!(facts.gpa.value, Gpa::Asked) {
         reasons.push("asks for GPA".to_string());
     }
 
@@ -672,6 +672,37 @@ mod tests {
         p.gpa = Some(3.5);
         let j3 = judge(Status::RulesDone, Some(&f), &p, 2027);
         assert_eq!(j3.verdict, Verdict::Apply);
+    }
+
+    #[test]
+    fn gpa_asked_ignored_when_profile_has_gpa() {
+        let mut f = clean();
+        f.gpa = Fact {
+            value: Gpa::Asked,
+            evidence: Some(Evidence {
+                source: Source::Form,
+                snippet: "what is your gpa?".to_string(),
+            }),
+        };
+
+        let p_high = Profile {
+            gpa: Some(4.0),
+            ..profile()
+        };
+        let j_high = judge(Status::RulesDone, Some(&f), &p_high, 2027);
+        assert_eq!(j_high.verdict, Verdict::Apply);
+
+        let p_low = Profile {
+            gpa: Some(2.5),
+            ..profile()
+        };
+        let j_low = judge(Status::RulesDone, Some(&f), &p_low, 2027);
+        assert_eq!(j_low.verdict, Verdict::Apply);
+
+        let p_none = profile();
+        let j_none = judge(Status::RulesDone, Some(&f), &p_none, 2027);
+        assert_eq!(j_none.verdict, Verdict::Maybe);
+        assert!(j_none.reason.contains("asks for GPA"));
     }
 
     #[test]
