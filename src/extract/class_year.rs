@@ -151,6 +151,25 @@ static HS_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+static GRAD_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(ph\.?\s?d|doctoral|master'?s)\b").expect("valid regex")
+});
+
+static GRAD_REQ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:currently\s+|actively\s+)?(?:pursuing|enrolled\s+(?:in|as)|working\s+towards?|matriculat\w*\s+in|candidate\s+for)\b.{0,60}?\b(?:ph\.?\s?d|doctoral|doctorate|master'?s|graduate\s+(?:degree|program|student|school|study)|advanced\s+degrees?)\b")
+        .expect("valid regex")
+});
+
+static GRAD_UNDERGRAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(bachelor\w*|undergrad\w*|b\.?s\.?|b\.?a\.?|bs/ms|freshm[ea]n\w*|sophomores?|rising\s+(?:junior|senior)s?|juniors?\s+(?:or|and)\s+seniors?)\b")
+        .expect("valid regex")
+});
+
+static GRAD_PAY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$|\bhourly\b|\bsalary\b|\bpay\b|\bcompensation\b|\brate\b|\bwage")
+        .expect("valid regex")
+});
+
 static COMPLETED_LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:at least|a minimum of|minimum of|minimum|completed?|completion of|finished)\b")
         .expect("valid regex")
@@ -170,6 +189,23 @@ fn high_school_only(text: &str) -> bool {
     HS_ONLY_RE.is_match(text)
         && !HS_COLLEGE_RE.is_match(text)
         && !HS_CREDENTIAL_RE.is_match(text)
+}
+
+fn grad_school_only(text: &str) -> bool {
+    if !GRAD_REQ_RE.is_match(text) {
+        return false;
+    }
+    if PREFERENCE_RE.is_match(text)
+        || EXCLUSION_RE.is_match(text)
+        || GRAD_PAY_RE.is_match(text)
+        || text.contains("unless")
+        || text.contains("or equivalent")
+        || text.ends_with('?')
+        || text.contains("are you")
+    {
+        return false;
+    }
+    true
 }
 
 fn rising_standing_year(target: &str, season_year: u16) -> Option<u16> {
@@ -488,6 +524,26 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
                 value: ClassYears::HighSchool,
                 evidence: ev(Source::Description, sent),
             };
+        }
+    }
+
+    // Grad-school-only (title, then description sentences)
+    if GRAD_TITLE_RE.is_match(&inp.title) && !GRAD_UNDERGRAD_RE.is_match(&inp.title) {
+        return Fact {
+            value: ClassYears::GradSchool,
+            evidence: ev(Source::Title, &inp.title),
+        };
+    }
+    if !GRAD_UNDERGRAD_RE.is_match(&inp.title)
+        && !inp.sentences.iter().any(|s| GRAD_UNDERGRAD_RE.is_match(s))
+    {
+        for sent in &inp.sentences {
+            if grad_school_only(sent) {
+                return Fact {
+                    value: ClassYears::GradSchool,
+                    evidence: ev(Source::Description, sent),
+                };
+            }
         }
     }
 
@@ -1120,6 +1176,70 @@ mod tests {
         assert_eq!(
             cy("Open to rising undergraduate juniors."),
             cy("Open to rising juniors.")
+        );
+    }
+
+    #[test]
+    fn grad_school_only_triggers() {
+        let pad = "You will build software with our team. ".repeat(6);
+        for t in [
+            "Currently enrolled in a Ph.D. program in Computer Science, Machine Learning, Cybersecurity, or a related quantitative field.",
+            "- Currently pursuing a Master's degree in Computer Science or a related technical discipline.",
+            "- Must be currently enrolled in a Master's or PhD degree program in Computer Science, Electrical Engineering, Robotics, or a related field.",
+            "Graduate: Must be enrolled as a full-time student in a master's degree program from an accredited institution.",
+            "- Enrolled in a master's degree or PhD program - or advanced graduate study - in Data Science, Analytics, Applied Mathematics.",
+            "- Currently enrolled in your first year of an advanced degrees program (MS, or Ph.D.) or will be enrolled by the fall of 2027",
+            "- Are enrolled in a PhD",
+        ] {
+            let desc = format!("{pad}{t}");
+            assert_eq!(cy(&desc), ClassYears::GradSchool, "{t}");
+        }
+    }
+
+    #[test]
+    fn grad_school_title_triggers() {
+        let p = PortalPage {
+            description: "You will build software with our team. ".repeat(6),
+            questions: vec![],
+        };
+        let f = class_years(&Input::new("Software Engineering Intern (PhD)", &p), 2027);
+        assert_eq!(f.value, ClassYears::GradSchool);
+        assert_eq!(f.evidence.unwrap().source, Source::Title);
+
+        let f = class_years(&Input::new("Data Science Engineer PhD Co-op", &p), 2027);
+        assert_eq!(f.value, ClassYears::GradSchool);
+        assert_eq!(f.evidence.unwrap().source, Source::Title);
+    }
+
+    #[test]
+    fn grad_school_mentions_do_not_trigger() {
+        let pad = "You will build software with our team. ".repeat(6);
+        for t in [
+            "- Current enrollment in a BS, MS, or PhD program in Computer Science or a related field.",
+            "Pursuing a Bachelor's or Master's degree in Computer Science.",
+            "- Working towards a degree in Computer Science, Engineering, or other STEM field, preferably in a PhD program, or in a Master's program with some prior research experience.",
+            "- Pursuing a PhD (strongly preferred) or Master's degree in Computer Science.",
+            "Are you matriculating in a Master's or PhD program?",
+            "Applicants who have graduated before September 2027 will not be considered unless they are entering/applying to a MS or PHD program after graduating.",
+            "- Proof of enrollment in current or into next program (MS, PhD)",
+            "- Currently pursuing a Master's degree in Computer Science.\n- Undergraduate students in their junior year are also welcome.",
+            "For candidates who are pursuing or have completed a graduate degree, the hourly rate is $30-$40.",
+        ] {
+            let desc = format!("{pad}{t}");
+            assert_ne!(cy(&desc), ClassYears::GradSchool, "{t}");
+        }
+
+        let p = PortalPage {
+            description: pad,
+            questions: vec![],
+        };
+        assert_ne!(
+            class_years(&Input::new("PhD or Undergraduate Research Intern", &p), 2027).value,
+            ClassYears::GradSchool
+        );
+        assert_ne!(
+            class_years(&Input::new("Scrum Master Intern", &p), 2027).value,
+            ClassYears::GradSchool
         );
     }
 }

@@ -97,6 +97,7 @@ pub struct Evidence {
 pub enum ClassYears {
     Grad(BTreeSet<u16>),
     HighSchool,
+    GradSchool,
     Any,
     Unknown,
 }
@@ -527,6 +528,16 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ClassYears>(r#"{"kind":"unknown"}"#).unwrap(),
             ClassYears::Unknown
+        );
+    }
+
+    #[test]
+    fn class_years_grad_school_serde() {
+        let json = serde_json::to_string(&ClassYears::GradSchool).unwrap();
+        assert_eq!(json, r#"{"kind":"grad_school"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClassYears>(&json).unwrap(),
+            ClassYears::GradSchool
         );
     }
 

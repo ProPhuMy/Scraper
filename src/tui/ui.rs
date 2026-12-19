@@ -669,6 +669,7 @@ fn render_loc_row_detail(frame: &mut Frame, area: Rect, block: Block, loc_row: &
                 format!("grad({})", years.join(","))
             }
             ClassYears::HighSchool => "high school".to_string(),
+            ClassYears::GradSchool => "grad school".to_string(),
             ClassYears::Any => "any".to_string(),
             ClassYears::Unknown => "unknown".to_string(),
         };
@@ -678,6 +679,7 @@ fn render_loc_row_detail(frame: &mut Frame, area: Rect, block: Block, loc_row: &
                 let val_str = match &llm.class_years.value {
                     ClassYears::Grad(years) => format_class_years(years),
                     ClassYears::HighSchool => "high school".to_string(),
+                    ClassYears::GradSchool => "grad school".to_string(),
                     ClassYears::Any => "any".to_string(),
                     ClassYears::Unknown => return None,
                 };
