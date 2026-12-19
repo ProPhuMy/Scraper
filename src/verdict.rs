@@ -7,10 +7,10 @@ use serde::Serialize;
 use crate::config::{Config, Profile};
 use crate::db;
 use crate::model::{
-    Citizenship, ClassYears, Experience, Facts, Gpa,
+    AuditKind, AuditReq, Citizenship, ClassYears, Experience, Facts, Gpa,
     Sponsorship, Status,
 };
-use crate::text::truncate_chars;
+use crate::text::{snippet, truncate_chars};
 use crate::views::{self, Tab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -28,6 +28,29 @@ pub struct Judgement {
     pub year_confirmed: bool,
 }
 
+static FIRST_NUMBER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\d+(?:\.\d+)?").expect("valid regex")
+});
+
+fn first_number_in_quote(s: &str) -> Option<f32> {
+    FIRST_NUMBER_RE.find(s).and_then(|m| m.as_str().parse::<f32>().ok())
+}
+
+fn audit_req_applies(req: &AuditReq, profile: &Profile) -> bool {
+    match req.kind {
+        AuditKind::CitizenshipOrAuthorization => profile.needs_sponsorship,
+        AuditKind::Gpa => match (profile.gpa, first_number_in_quote(&req.quote)) {
+            (Some(g), Some(x)) => x > g,
+            _ => true,
+        },
+        AuditKind::Experience => !profile.has_prior_internship,
+        AuditKind::DegreeLevel
+        | AuditKind::Graduation
+        | AuditKind::ClassStanding
+        | AuditKind::Other => true,
+    }
+}
+
 pub fn judge_row(
     row: &db::Row,
     profile: &Profile,
@@ -43,7 +66,19 @@ pub fn judge_row(
             };
         }
     }
-    judge(row.status, row.facts.as_ref(), profile, season_year)
+    let j = judge(row.status, row.facts.as_ref(), profile, season_year);
+    if j.verdict == Verdict::Apply {
+        if let Some(ref reqs) = row.audit {
+            if let Some(req) = reqs.iter().find(|r| audit_req_applies(r, profile)) {
+                return Judgement {
+                    verdict: Verdict::Maybe,
+                    reason: format!(r#"AI flag: {}: "{}""#, req.reason, snippet(&req.quote)),
+                    year_confirmed: j.year_confirmed,
+                };
+            }
+        }
+    }
+    j
 }
 
 pub fn shows_unchecked_star(row: &db::Row, j: &Judgement) -> bool {
@@ -976,6 +1011,7 @@ mod tests {
             asks_location: false,
             form_checked: true,
             note: None,
+            audit: None,
         }
     }
 
@@ -1711,5 +1747,164 @@ mod tests {
             r#"grad students only: "currently pursuing a master's degree in computer science""#
         );
         assert!(!j.year_confirmed);
+    }
+
+    #[test]
+    fn judge_row_audit_flags_apply_and_preserves_year_confirmed() {
+        let mut row = make_test_row(1, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        let long_quote = format!("Must hold a Master's degree {}", "x".repeat(250));
+        row.audit = Some(vec![AuditReq {
+            kind: AuditKind::DegreeLevel,
+            quote: long_quote,
+            reason: "Master's required".into(),
+        }]);
+
+        let j_unconfirmed = judge_row(&row, &profile(), 2027);
+        assert_eq!(j_unconfirmed.verdict, Verdict::Maybe);
+        assert!(!j_unconfirmed.year_confirmed);
+        assert!(j_unconfirmed.reason.starts_with(r#"AI flag: Master's required: "Must hold a Master's degree "#));
+        // Snippet inside quotes is capped at 200 chars
+        let quote_part = j_unconfirmed.reason.split('"').nth(1).unwrap();
+        assert_eq!(quote_part.chars().count(), 200);
+
+        let mut facts_grad = clean();
+        facts_grad.class_years = Fact {
+            value: ClassYears::Grad(BTreeSet::from([2030])),
+            evidence: None,
+        };
+        row.facts = Some(facts_grad);
+        let j_confirmed = judge_row(&row, &profile(), 2027);
+        assert_eq!(j_confirmed.verdict, Verdict::Maybe);
+        assert!(j_confirmed.year_confirmed);
+    }
+
+    #[test]
+    fn judge_row_audit_leaves_no_and_maybe_untouched() {
+        let req = vec![AuditReq {
+            kind: AuditKind::DegreeLevel,
+            quote: "Must hold a Master's degree".into(),
+            reason: "Master's required".into(),
+        }];
+
+        // 1. Rule blocker -> No
+        let mut f_no = clean();
+        f_no.citizenship = Fact {
+            value: Citizenship::Required,
+            evidence: Some(Evidence {
+                source: Source::Description,
+                snippet: "US citizen only".into(),
+            }),
+        };
+        let mut row_no = make_test_row(1, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        row_no.facts = Some(f_no);
+        row_no.audit = Some(req.clone());
+        let j_no = judge_row(&row_no, &profile(), 2027);
+        assert_eq!(j_no.verdict, Verdict::No);
+        assert!(!j_no.reason.contains("AI flag"));
+
+        // 2. Gone -> No
+        let mut row_gone = make_test_row(2, "Acme", "SWE", false, crate::db::Marks::default(), false, Status::Gone);
+        row_gone.audit = Some(req.clone());
+        let j_gone = judge_row(&row_gone, &profile(), 2027);
+        assert_eq!(j_gone.verdict, Verdict::No);
+        assert_eq!(j_gone.reason, "posting closed");
+
+        // 3. Note -> No
+        let mut row_note = make_test_row(3, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        row_note.note = Some("bad pay".into());
+        row_note.audit = Some(req.clone());
+        let j_note = judge_row(&row_note, &profile(), 2027);
+        assert_eq!(j_note.verdict, Verdict::No);
+        assert_eq!(j_note.reason, "your note: bad pay");
+
+        // 4. Unknown fact -> Maybe (untouched)
+        let mut f_maybe = clean();
+        f_maybe.gpa.value = Gpa::Unknown;
+        let mut row_maybe = make_test_row(4, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        row_maybe.facts = Some(f_maybe);
+        row_maybe.audit = Some(req.clone());
+        let j_maybe = judge_row(&row_maybe, &profile(), 2027);
+        assert_eq!(j_maybe.verdict, Verdict::Maybe);
+        assert_eq!(j_maybe.reason, "unclear: gpa");
+
+        // 5. Sponsorship::Asked -> Maybe (untouched)
+        let mut f_asked = clean();
+        f_asked.sponsorship.value = Sponsorship::Asked;
+        let mut row_asked = make_test_row(5, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+        row_asked.facts = Some(f_asked);
+        row_asked.audit = Some(req);
+        let j_asked = judge_row(&row_asked, &profile(), 2027);
+        assert_eq!(j_asked.verdict, Verdict::Maybe);
+        assert_eq!(j_asked.reason, "asks about sponsorship");
+    }
+
+    #[test]
+    fn judge_row_audit_profile_filters() {
+        let mut row = make_test_row(1, "Acme", "SWE", true, crate::db::Marks::default(), false, Status::RulesDone);
+
+        // CitizenshipOrAuthorization
+        row.audit = Some(vec![AuditReq {
+            kind: AuditKind::CitizenshipOrAuthorization,
+            quote: "Must be authorized to work without sponsorship".into(),
+            reason: "no sponsorship".into(),
+        }]);
+        let mut p = profile();
+        p.needs_sponsorship = false;
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
+        p.needs_sponsorship = true;
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
+
+        // Gpa 3.0 vs 4.0
+        row.audit = Some(vec![AuditReq {
+            kind: AuditKind::Gpa,
+            quote: "Minimum 3.0 GPA required".into(),
+            reason: "3.0 GPA".into(),
+        }]);
+        p.gpa = Some(4.0);
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
+
+        // Gpa 3.5 vs None / 3.2
+        row.audit = Some(vec![AuditReq {
+            kind: AuditKind::Gpa,
+            quote: "Minimum 3.5 GPA required".into(),
+            reason: "3.5 GPA".into(),
+        }]);
+        p.gpa = None;
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
+        p.gpa = Some(3.2);
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
+
+        // Experience
+        row.audit = Some(vec![AuditReq {
+            kind: AuditKind::Experience,
+            quote: "Prior industry internship required".into(),
+            reason: "prior internship".into(),
+        }]);
+        p.has_prior_internship = true;
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Apply);
+        p.has_prior_internship = false;
+        assert_eq!(judge_row(&row, &p, 2027).verdict, Verdict::Maybe);
+
+        // DegreeLevel, Graduation, ClassStanding, Other always apply
+        for kind in [
+            AuditKind::DegreeLevel,
+            AuditKind::Graduation,
+            AuditKind::ClassStanding,
+            AuditKind::Other,
+        ] {
+            row.audit = Some(vec![AuditReq {
+                kind,
+                quote: "Some hard requirement text".into(),
+                reason: "blocked".into(),
+            }]);
+            let p_all_good = Profile {
+                class_year: 1,
+                expected_graduation: None,
+                gpa: Some(4.0),
+                needs_sponsorship: false,
+                has_prior_internship: true,
+            };
+            assert_eq!(judge_row(&row, &p_all_good, 2027).verdict, Verdict::Maybe);
+        }
     }
 }

@@ -951,6 +951,7 @@ mod tests {
             asks_location: false,
             form_checked: false,
             note: None,
+            audit: None,
         }
     }
 
@@ -1135,6 +1136,7 @@ mod tests {
             asks_location: false,
             form_checked: false,
             note: None,
+            audit: None,
         }
     }
 

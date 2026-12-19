@@ -743,6 +743,15 @@ impl App {
             Progress::LlmClientError(_) => {
                 self.refresh_llm_note = Some("(LLM: not set up)");
             }
+            Progress::AuditStarted { total } => {
+                self.progress = Some(format!("double-check 0/{total}"));
+            }
+            Progress::AuditChecked { done, total, .. } => {
+                self.progress = Some(format!("double-check {done}/{total}"));
+            }
+            Progress::AuditQuota { .. } => {
+                self.refresh_llm_note = Some("(LLM: quota reached)");
+            }
             _ => {}
         }
     }
@@ -915,6 +924,7 @@ mod tests {
             asks_location: false,
             form_checked: false,
             note: None,
+            audit: None,
         }
     }
 
@@ -1265,6 +1275,34 @@ mod tests {
 
         app.on_progress(&crate::commands::Progress::NothingToScan);
         assert_eq!(app.progress.as_deref(), Some("nothing new to scan"));
+    }
+
+    #[test]
+    fn tui_on_progress_audit_variants() {
+        let r1 = make_row(1, "Acme", "SWE", true, Marks::default());
+        let cfg = test_config();
+        let mut app = App::new(vec![r1.clone()], &cfg);
+        app.refreshing = true;
+
+        app.on_progress(&crate::commands::Progress::AuditStarted { total: 10 });
+        assert_eq!(app.progress.as_deref(), Some("double-check 0/10"));
+
+        app.on_progress(&crate::commands::Progress::AuditChecked {
+            done: 3,
+            total: 10,
+            company: "Acme".into(),
+            title: "SWE".into(),
+            flag: Some("Master's required".into()),
+        });
+        assert_eq!(app.progress.as_deref(), Some("double-check 3/10"));
+
+        app.on_progress(&crate::commands::Progress::AuditQuota {
+            detail: "TPD".into(),
+            checked: 3,
+        });
+        assert_eq!(app.refresh_llm_note, Some("(LLM: quota reached)"));
+        app.on_refresh_finished(Ok(()), vec![r1]);
+        assert!(app.progress.as_ref().unwrap().contains("(LLM: quota reached)"));
     }
 
     #[test]

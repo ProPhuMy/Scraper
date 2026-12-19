@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Job, NewJob, PortalPage, Facts, Status, Provider};
+use crate::model::{AuditReq, Facts, Job, NewJob, PortalPage, Provider, Status};
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -54,7 +54,9 @@ pub(crate) fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             hidden INTEGER NOT NULL DEFAULT 0,
             applied_at INTEGER,
             first_seen INTEGER,
-            note TEXT
+            note TEXT,
+            audit TEXT,
+            audited_at INTEGER
         );
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
@@ -84,6 +86,12 @@ pub(crate) fn init_schema(conn: &Connection) -> anyhow::Result<()> {
     }
     if !columns.contains("note") {
         conn.execute("ALTER TABLE jobs ADD COLUMN note TEXT", [])?;
+    }
+    if !columns.contains("audit") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN audit TEXT", [])?;
+    }
+    if !columns.contains("audited_at") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN audited_at INTEGER", [])?;
     }
 
     // Migration: split LLM facts out of `facts` into `llm_facts`
@@ -291,6 +299,8 @@ pub fn upsert_jobs(conn: &mut Connection, jobs: &[NewJob]) -> anyhow::Result<Syn
                             page = NULL,
                             facts = NULL,
                             llm_facts = NULL,
+                            audit = NULL,
+                            audited_at = NULL,
                             scanned_at = NULL,
                             active = 1
                         WHERE id = ?9",
@@ -365,7 +375,7 @@ pub fn save_page(conn: &Connection, job_id: i64, page: &PortalPage, facts: &Fact
         .as_secs() as i64;
 
     conn.execute(
-        "UPDATE jobs SET status = 'rules_done', page = ?1, facts = ?2, llm_facts = NULL, scanned_at = ?3, last_error = NULL WHERE id = ?4",
+        "UPDATE jobs SET status = 'rules_done', page = ?1, facts = ?2, llm_facts = NULL, audit = NULL, audited_at = NULL, scanned_at = ?3, last_error = NULL WHERE id = ?4",
         params![page_json, facts_json, now, job_id],
     )?;
     Ok(())
@@ -470,6 +480,55 @@ pub fn save_llm(conn: &Connection, job_id: i64, llm_facts: &Facts) -> anyhow::Re
     conn.execute(
         "UPDATE jobs SET status = 'llm_done', llm_facts = ?1, last_error = NULL WHERE id = ?2",
         params![llm_facts_json, job_id],
+    )?;
+    Ok(())
+}
+
+/// Returns `(job_id -> PortalPage)` for active, unapplied, unhidden, unaudited rows with a saved
+/// page and `status` in `('rules_done', 'llm_done')` within `max_age_days` (starred exempt).
+pub fn unaudited_pages(
+    conn: &Connection,
+    max_age_days: u32,
+    now: i64,
+) -> anyhow::Result<HashMap<i64, PortalPage>> {
+    let cutoff = now.saturating_sub((max_age_days as i64) * 86400);
+    let mut stmt = conn.prepare(
+        "SELECT id, page FROM jobs
+         WHERE active = 1
+           AND status IN ('rules_done', 'llm_done')
+           AND page IS NOT NULL
+           AND hidden = 0
+           AND applied_at IS NULL
+           AND audited_at IS NULL
+           AND (starred = 1 OR ?1 = 0 OR date_posted >= ?2)"
+    )?;
+
+    let rows = stmt.query_map(params![max_age_days, cutoff], |row| {
+        let id: i64 = row.get(0)?;
+        let page_str: String = row.get(1)?;
+        Ok((id, page_str))
+    })?;
+
+    let mut pages = HashMap::new();
+    for r in rows {
+        let (id, page_str) = r?;
+        let page: PortalPage = serde_json::from_str(&page_str)
+            .with_context(|| format!("failed to parse page JSON for job id {id}"))?;
+        pages.insert(id, page);
+    }
+    Ok(pages)
+}
+
+pub fn save_audit(
+    conn: &Connection,
+    job_id: i64,
+    reqs: &[AuditReq],
+    now: i64,
+) -> anyhow::Result<()> {
+    let audit_json = serde_json::to_string(reqs).context("failed to serialize AuditReq list")?;
+    conn.execute(
+        "UPDATE jobs SET audit = ?1, audited_at = ?2 WHERE id = ?3",
+        params![audit_json, now, job_id],
     )?;
     Ok(())
 }
@@ -580,6 +639,7 @@ pub struct Row {
     pub asks_location: bool,
     pub form_checked: bool,
     pub note: Option<String>,
+    pub audit: Option<Vec<AuditReq>>,
 }
 
 pub fn set_note(conn: &Connection, job_id: i64, note: Option<&str>) -> anyhow::Result<()> {
@@ -630,7 +690,8 @@ pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<Row>> {
         "SELECT id, simplify_id, company, title, url, provider, status, facts, date_posted,
                 active, starred, hidden, applied_at, first_seen, locations, page, llm_facts,
                 note,
-                CASE WHEN page IS NOT NULL AND json_valid(page) THEN COALESCE(json_array_length(page, '$.questions'), 0) > 0 ELSE 0 END
+                CASE WHEN page IS NOT NULL AND json_valid(page) THEN COALESCE(json_array_length(page, '$.questions'), 0) > 0 ELSE 0 END,
+                audit
          FROM jobs
          WHERE active = 1 OR starred = 1 OR hidden = 1 OR applied_at IS NOT NULL
          ORDER BY date_posted DESC"
@@ -656,6 +717,7 @@ pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<Row>> {
         let llm_facts_str: Option<String> = row.get(16)?;
         let note: Option<String> = row.get(17)?;
         let form_checked_int: i64 = row.get(18)?;
+        let audit_str: Option<String> = row.get(19)?;
         let form_checked = form_checked_int != 0;
 
         let provider = Provider::parse(&provider_str);
@@ -709,12 +771,13 @@ pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<Row>> {
             llm_facts_str,
             form_checked,
             note,
+            audit_str,
         ))
     })?;
 
     let mut result = Vec::new();
     for r in rows {
-        let (job, status, facts_str, date_posted, active, marks, is_new, locations, asks_location, llm_facts_str, form_checked, note) = r?;
+        let (job, status, facts_str, date_posted, active, marks, is_new, locations, asks_location, llm_facts_str, form_checked, note, audit_str) = r?;
         let facts = match facts_str {
             Some(s) => Some(
                 serde_json::from_str::<Facts>(&s)
@@ -725,6 +788,9 @@ pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<Row>> {
         let llm_facts = llm_facts_str
             .as_deref()
             .and_then(|s| serde_json::from_str::<Facts>(s).ok());
+        let audit = audit_str
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<AuditReq>>(s).ok());
         result.push(Row {
             job,
             status,
@@ -738,6 +804,7 @@ pub fn list_jobs(conn: &Connection) -> anyhow::Result<Vec<Row>> {
             asks_location,
             form_checked,
             note,
+            audit,
         });
     }
 
@@ -2030,5 +2097,122 @@ mod tests {
         assert!(!r3.form_checked);
         assert!(r4.form_checked);
         assert!(!r5.form_checked);
+    }
+
+    #[test]
+    fn migration_audit_columns_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY,
+                simplify_id TEXT UNIQUE NOT NULL,
+                company TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                url TEXT NOT NULL,
+                locations TEXT NOT NULL,
+                date_posted INTEGER NOT NULL,
+                date_updated INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                page TEXT,
+                facts TEXT,
+                llm_facts TEXT,
+                scanned_at INTEGER,
+                starred INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                applied_at INTEGER,
+                first_seen INTEGER,
+                note TEXT
+            );"
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (
+                simplify_id, company, title, category, provider, url,
+                locations, date_posted, date_updated, status
+            ) VALUES (
+                'old_1', 'OldCo', 'SWE', 'Software', 'other', 'https://example.com/old',
+                '[]', 1000, 1000, 'rules_done'
+            )",
+            [],
+        ).unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(jobs)").unwrap();
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(cols.contains("audit"));
+        assert!(cols.contains("audited_at"));
+
+        let rows = list_jobs(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].audit, None);
+    }
+
+    #[test]
+    fn save_page_clears_audit() {
+        let mut c = open_in_memory().unwrap();
+        upsert_jobs(&mut c, &[nj("a", 100)]).unwrap();
+
+        let page = PortalPage {
+            description: "desc".to_string(),
+            questions: vec![],
+        };
+        let facts = Facts::unknown();
+        save_page(&c, 1, &page, &facts).unwrap();
+
+        let reqs = vec![AuditReq {
+            kind: crate::model::AuditKind::DegreeLevel,
+            quote: "Currently enrolled in a Master's degree program".to_string(),
+            reason: "Master's required".to_string(),
+        }];
+        save_audit(&c, 1, &reqs, 5000).unwrap();
+
+        let rows = list_jobs(&c).unwrap();
+        assert_eq!(rows[0].audit, Some(reqs));
+        let audited_at: Option<i64> = c
+            .query_row("SELECT audited_at FROM jobs WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audited_at, Some(5000));
+
+        save_page(&c, 1, &page, &facts).unwrap();
+        let rows_after = list_jobs(&c).unwrap();
+        assert_eq!(rows_after[0].audit, None);
+        let (audit_col, audited_at_col): (Option<String>, Option<i64>) = c
+            .query_row("SELECT audit, audited_at FROM jobs WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(audit_col, None);
+        assert_eq!(audited_at_col, None);
+    }
+
+    #[test]
+    fn save_audit_empty_list_sets_audited_at() {
+        let mut c = open_in_memory().unwrap();
+        upsert_jobs(&mut c, &[nj("a", 100)]).unwrap();
+
+        let page = PortalPage {
+            description: "desc".to_string(),
+            questions: vec![],
+        };
+        save_page(&c, 1, &page, &Facts::unknown()).unwrap();
+
+        save_audit(&c, 1, &[], 9999).unwrap();
+
+        let rows = list_jobs(&c).unwrap();
+        assert_eq!(rows[0].audit, Some(vec![]));
+        let audited_at: Option<i64> = c
+            .query_row("SELECT audited_at FROM jobs WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audited_at, Some(9999));
     }
 }

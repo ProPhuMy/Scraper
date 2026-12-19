@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::time::Duration;
-use crate::config::LlmConfig;
+use crate::config::{LlmConfig, Profile};
 use crate::model::{
-    Citizenship, ClassYears, Evidence, Experience, Fact, Facts, Gpa, PortalPage, Source,
-    Sponsorship,
+    AuditKind, AuditReq, Citizenship, ClassYears, Evidence, Experience, Fact, Facts, Gpa,
+    PortalPage, Source, Sponsorship,
 };
 use crate::portals::USER_AGENT;
 use crate::text::truncate_chars;
@@ -284,6 +284,17 @@ pub enum LlmOutcome {
     QuotaExhausted(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Requirements(Vec<AuditReq>),
+    QuotaExhausted(String),
+}
+
+enum ChatOutcome {
+    Content(String),
+    QuotaExhausted(String),
+}
+
 impl LlmClient {
     pub fn from_config(cfg: &LlmConfig) -> anyhow::Result<LlmClient> {
         dotenvy::dotenv().ok();
@@ -314,16 +325,9 @@ impl LlmClient {
         })
     }
 
-    pub async fn settle(
-        &self,
-        title: &str,
-        page: &PortalPage,
-        facts: &Facts,
-        season_year: u16,
-    ) -> anyhow::Result<LlmOutcome> {
-        let (sys, user) = build_messages(title, page, facts, season_year);
+    async fn chat_completion(&self, sys: &str, user: &str) -> anyhow::Result<ChatOutcome> {
         let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
-        let body = build_chat_body(&self.cfg, &sys, &user);
+        let body = build_chat_body(&self.cfg, sys, user);
 
         let mut attempt = 0;
         loop {
@@ -386,7 +390,7 @@ impl LlmClient {
 
                     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                         match classify_429(&text) {
-                            RateLimit::Daily(d) => return Ok(LlmOutcome::QuotaExhausted(d)),
+                            RateLimit::Daily(d) => return Ok(ChatOutcome::QuotaExhausted(d)),
                             RateLimit::PerMinute => {
                                 if attempt <= 3 {
                                     let retry_after = headers
@@ -439,8 +443,7 @@ impl LlmClient {
                             )
                         })?;
 
-                    let settled = parse_answer(content, facts, title, page)?;
-                    return Ok(LlmOutcome::Facts(settled));
+                    return Ok(ChatOutcome::Content(content.to_string()));
                 }
                 Err(e) => {
                     if attempt == 1 {
@@ -450,6 +453,40 @@ impl LlmClient {
                         anyhow::bail!("LLM request error: {e}");
                     }
                 }
+            }
+        }
+    }
+
+    pub async fn settle(
+        &self,
+        title: &str,
+        page: &PortalPage,
+        facts: &Facts,
+        season_year: u16,
+    ) -> anyhow::Result<LlmOutcome> {
+        let (sys, user) = build_messages(title, page, facts, season_year);
+        match self.chat_completion(&sys, &user).await? {
+            ChatOutcome::QuotaExhausted(d) => Ok(LlmOutcome::QuotaExhausted(d)),
+            ChatOutcome::Content(content) => {
+                let settled = parse_answer(&content, facts, title, page)?;
+                Ok(LlmOutcome::Facts(settled))
+            }
+        }
+    }
+
+    pub async fn audit(
+        &self,
+        title: &str,
+        page: &PortalPage,
+        profile: &Profile,
+        season_year: u16,
+    ) -> anyhow::Result<AuditOutcome> {
+        let (sys, user) = build_audit_messages(title, page, profile, season_year);
+        match self.chat_completion(&sys, &user).await? {
+            ChatOutcome::QuotaExhausted(d) => Ok(AuditOutcome::QuotaExhausted(d)),
+            ChatOutcome::Content(content) => {
+                let reqs = parse_audit_answer(&content, title, page)?;
+                Ok(AuditOutcome::Requirements(reqs))
             }
         }
     }
@@ -625,6 +662,84 @@ pub fn build_messages(
     ));
 
     (sys, user)
+}
+
+pub fn build_audit_messages(
+    title: &str,
+    page: &PortalPage,
+    profile: &Profile,
+    season_year: u16,
+) -> (String, String) {
+    let year_label = match profile.class_year {
+        1 => "first-year undergraduate",
+        2 => "second-year undergraduate",
+        3 => "third-year undergraduate",
+        4 => "fourth-year undergraduate",
+        _ => "undergraduate",
+    };
+    let grad_year = profile.grad_year(season_year);
+    let sys = format!(
+        "You double-check internship postings that passed initial eligibility rules. Answer ONLY with a JSON object.\n\
+         The student is a {year_label} (class year {class_year}), expected graduation {grad_year}, applying for summer {season_year}.\n\
+         List up to 5 HARD eligibility requirements in the posting that this student may not meet, using this exact schema:\n\
+         {{\"requirements\":[{{\"kind\":\"degree_level|graduation|class_standing|citizenship_or_authorization|gpa|experience|other\",\"quote\":\"exact text from the posting\",\"reason\":\"short plain phrase\"}}]}}\n\
+         If there are none, return {{\"requirements\":[]}}.\n\
+         Rules:\n\
+         - Include ONLY hard requirements (e.g. \"must\", \"required\", \"only\", \"currently enrolled in...\", \"limited to\").\n\
+         - Do NOT include preferences (\"preferred\", \"a plus\", \"ideally\", \"nice to have\", \"or equivalent experience\").\n\
+         - Do NOT include EEO/legal boilerplate, location/on-site/hours requirements, or technical skills/tech stack.\n\
+         - Always include hard citizenship/work-authorization restrictions and hard GPA minimums when present (the student's citizenship, sponsorship, GPA, and prior-experience status are not provided).\n\
+         - Every \"quote\" MUST be an exact, verbatim substring from the posting (at least 10 characters).",
+        class_year = profile.class_year,
+    );
+
+    let collapsed = collapse_whitespace(&page.description);
+    let desc = truncate_chars(&collapsed, 8_000);
+    let questions = format_questions(&page.questions);
+    let mut user = format!("Title: {title}\nDescription:\n{desc}");
+    if !questions.is_empty() {
+        user.push_str("\nForm questions:\n");
+        user.push_str(&questions);
+    }
+
+    (sys, user)
+}
+
+#[derive(serde::Deserialize)]
+struct RawAuditResponse {
+    #[serde(default)]
+    requirements: Option<Vec<AuditReq>>,
+}
+
+pub fn parse_audit_answer(
+    content: &str,
+    title: &str,
+    page: &PortalPage,
+) -> anyhow::Result<Vec<AuditReq>> {
+    let cleaned = strip_code_fences(content);
+    let parsed: serde_json::Value = serde_json::from_str(cleaned)?;
+    if !parsed.is_object() {
+        anyhow::bail!("expected JSON object");
+    }
+    let resp: RawAuditResponse = serde_json::from_value(parsed)?;
+    let raw_reqs = resp.requirements.unwrap_or_default();
+    let mut kept = Vec::new();
+    for req in raw_reqs {
+        let quote = req.quote.trim().to_string();
+        let reason = req.reason.trim().to_string();
+        if reason.is_empty() || quote.chars().count() < 10 {
+            continue;
+        }
+        if !evidence_in_posting(&quote, title, page) {
+            continue;
+        }
+        kept.push(AuditReq {
+            kind: req.kind,
+            quote,
+            reason,
+        });
+    }
+    Ok(kept)
 }
 
 fn strip_code_fences(content: &str) -> &str {
@@ -1624,6 +1739,7 @@ mod tests {
             requests_per_minute: 10,
             max_age_days: 30,
             reasoning_effort: None,
+            double_check_per_scan: 25,
         };
         let err = LlmClient::from_config(&cfg).unwrap_err().to_string();
         assert!(err.contains("DEFINITELY_NON_EXISTENT_VAR_XYZ_12345"));
@@ -1720,6 +1836,7 @@ mod tests {
             requests_per_minute: 30,
             max_age_days: 30,
             reasoning_effort: None,
+            double_check_per_scan: 25,
         };
         let body_none = build_chat_body(&cfg, "sys", "user");
         assert!(body_none.get("reasoning_effort").is_none());
@@ -1889,5 +2006,112 @@ mod tests {
             "required",
             "Must comply with ITAR; only US persons."
         ));
+    }
+
+    #[test]
+    fn parse_audit_answer_plain_and_fenced_json() {
+        let page = PortalPage {
+            description: "Must be enrolled in a Master's or PhD program. Minimum 3.5 GPA required.".into(),
+            questions: vec![],
+        };
+        let plain = r#"{"requirements":[{"kind":"degree_level","quote":"Must be enrolled in a Master's or PhD program","reason":"Master's/PhD only"}]}"#;
+        let parsed = parse_audit_answer(plain, "ML Intern", &page).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, AuditKind::DegreeLevel);
+        assert_eq!(parsed[0].quote, "Must be enrolled in a Master's or PhD program");
+        assert_eq!(parsed[0].reason, "Master's/PhD only");
+
+        let fenced = "```json\n{\"requirements\":[{\"kind\":\"gpa\",\"quote\":\"Minimum 3.5 GPA required\",\"reason\":\"3.5 GPA minimum\"}]}\n```";
+        let parsed_fenced = parse_audit_answer(fenced, "ML Intern", &page).unwrap();
+        assert_eq!(parsed_fenced.len(), 1);
+        assert_eq!(parsed_fenced[0].kind, AuditKind::Gpa);
+
+        let fenced_bare = "```\n{\"requirements\":[{\"kind\":\"gpa\",\"quote\":\"Minimum 3.5 GPA required\",\"reason\":\"3.5 GPA minimum\"}]}\n```";
+        let parsed_bare = parse_audit_answer(fenced_bare, "ML Intern", &page).unwrap();
+        assert_eq!(parsed_bare.len(), 1);
+    }
+
+    #[test]
+    fn parse_audit_answer_garbage_and_missing_list() {
+        let page = PortalPage {
+            description: "Some text".into(),
+            questions: vec![],
+        };
+        assert!(parse_audit_answer("not json at all", "SWE", &page).is_err());
+        assert!(parse_audit_answer("[1, 2, 3]", "SWE", &page).is_err());
+        assert_eq!(parse_audit_answer("{}", "SWE", &page).unwrap(), Vec::<AuditReq>::new());
+    }
+
+    #[test]
+    fn parse_audit_answer_unknown_kind_becomes_other() {
+        let page = PortalPage {
+            description: "Applicants must be at least 21 years of age.".into(),
+            questions: vec![],
+        };
+        let raw = r#"{"requirements":[{"kind":"age_limit","quote":"Applicants must be at least 21 years of age.","reason":"age 21+ required"}]}"#;
+        let parsed = parse_audit_answer(raw, "SWE", &page).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].kind, AuditKind::Other);
+    }
+
+    #[test]
+    fn parse_audit_answer_validation_drops_bad_quotes() {
+        let page = PortalPage {
+            description: "3.5 GPA. Must be currently enrolled in a Master's degree program.".into(),
+            questions: vec![FormQuestion {
+                label: "Are you a rising senior graduating in 2028?".into(),
+                options: vec!["Yes".into(), "No".into()],
+            }],
+        };
+        let raw = r#"{"requirements":[
+            {"kind":"gpa","quote":"3.5 GPA.","reason":"short quote"},
+            {"kind":"degree_level","quote":"Fabricated requirement not in posting","reason":"hallucinated"},
+            {"kind":"degree_level","quote":"Must be currently enrolled in a Master's degree program.","reason":"Master's required"},
+            {"kind":"class_standing","quote":"Are you a rising senior graduating in 2028?","reason":"senior only"},
+            {"kind":"other","quote":"PhD Intern only","reason":"title match"}
+        ]}"#;
+        let parsed = parse_audit_answer(raw, "PhD Intern only", &page).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].reason, "Master's required");
+        assert_eq!(parsed[1].reason, "senior only");
+        assert_eq!(parsed[2].reason, "title match");
+    }
+
+    #[test]
+    fn audit_prompt_privacy_and_truncation() {
+        let long_desc = "é🦀".repeat(5_000);
+        let page = PortalPage {
+            description: long_desc,
+            questions: vec![FormQuestion {
+                label: "Degree level?".into(),
+                options: vec!["BS".into(), "MS".into()],
+            }],
+        };
+        let p1 = Profile {
+            class_year: 1,
+            expected_graduation: None,
+            gpa: None,
+            needs_sponsorship: true,
+            has_prior_internship: false,
+        };
+        let p2 = Profile {
+            class_year: 1,
+            expected_graduation: None,
+            gpa: Some(3.75),
+            needs_sponsorship: false,
+            has_prior_internship: true,
+        };
+
+        let (sys1, user1) = build_audit_messages("SWE Intern", &page, &p1, 2027);
+        let (sys2, user2) = build_audit_messages("SWE Intern", &page, &p2, 2027);
+
+        assert_eq!(sys1, sys2);
+        assert_eq!(user1, user2);
+        assert!(sys1.contains("first-year undergraduate (class year 1)"));
+        assert!(sys1.contains("expected graduation 2030"));
+        assert!(sys1.contains("applying for summer 2027"));
+        assert!(!sys1.contains("3.75") && !user1.contains("3.75"));
+        assert!(user1.contains("- Degree level? [options: BS | MS]"));
+        assert!(user1.chars().count() < 8_200);
     }
 }

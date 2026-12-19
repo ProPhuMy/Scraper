@@ -53,6 +53,10 @@ fn default_max_age_days() -> u32 {
     30
 }
 
+fn default_double_check_per_scan() -> usize {
+    25
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct LlmConfig {
     pub base_url: String,
@@ -65,6 +69,8 @@ pub struct LlmConfig {
     pub max_age_days: u32,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default = "default_double_check_per_scan")]
+    pub double_check_per_scan: usize,
 }
 
 fn default_recheck_days() -> u32 {
@@ -308,6 +314,37 @@ mod tests {
         assert_eq!(llm.api_key_env, "LLM_API_KEY");
         assert_eq!(llm.requests_per_minute, 10);
         assert_eq!(llm.max_age_days, 30);
+        assert_eq!(llm.double_check_per_scan, 25);
+    }
+
+    #[test]
+    fn llm_config_double_check_default() {
+        let toml_default = r#"
+            [profile]
+            class_year = 1
+            needs_sponsorship = false
+            has_prior_internship = false
+
+            [llm]
+            base_url = "https://example.com/v1"
+            model = "test-model"
+        "#;
+        let c1 = parse(toml_default).unwrap();
+        assert_eq!(c1.llm.unwrap().double_check_per_scan, 25);
+
+        let toml_zero = r#"
+            [profile]
+            class_year = 1
+            needs_sponsorship = false
+            has_prior_internship = false
+
+            [llm]
+            base_url = "https://example.com/v1"
+            model = "test-model"
+            double_check_per_scan = 0
+        "#;
+        let c2 = parse(toml_zero).unwrap();
+        assert_eq!(c2.llm.unwrap().double_check_per_scan, 0);
     }
 
     #[test]

@@ -350,6 +350,26 @@ impl Facts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum AuditKind {
+    DegreeLevel,
+    Graduation,
+    ClassStanding,
+    CitizenshipOrAuthorization,
+    Gpa,
+    Experience,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditReq {
+    pub kind: AuditKind,
+    pub quote: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     Pending,
     RulesDone,

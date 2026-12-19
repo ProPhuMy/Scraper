@@ -3,13 +3,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::Config;
+use crate::config::{Config, Profile};
 use crate::db;
 use crate::extract;
-use crate::llm::{LlmClient, LlmOutcome};
-use crate::model::{Facts, Fetched, Status};
+use crate::llm::{AuditOutcome, LlmClient, LlmOutcome};
+use crate::model::{Facts, Fetched, Job, PortalPage, Status};
 use crate::portals;
 use crate::simplify;
+use crate::verdict::{judge_row, Verdict};
 
 pub fn host_of(url: &str) -> String {
     match reqwest::Url::parse(url) {
@@ -67,6 +68,20 @@ pub enum Progress {
     LlmError {
         job_id: i64,
         error: String,
+    },
+    AuditStarted {
+        total: usize,
+    },
+    AuditChecked {
+        done: usize,
+        total: usize,
+        company: String,
+        title: String,
+        flag: Option<String>,
+    },
+    AuditQuota {
+        detail: String,
+        checked: usize,
     },
 }
 
@@ -197,7 +212,71 @@ pub fn format_progress(p: &Progress) -> Option<(bool, String)> {
         Progress::LlmError { job_id, error } => {
             Some((true, format!("LLM error for job {job_id}: {error}")))
         }
+        Progress::AuditStarted { .. } => None,
+        Progress::AuditChecked {
+            done,
+            total,
+            company,
+            title,
+            flag,
+        } => match flag {
+            Some(f) => Some((
+                false,
+                format!("[Audit {done}/{total}] {company} \u{2014} {title}: AI flag: {f}"),
+            )),
+            None => Some((
+                false,
+                format!("[Audit {done}/{total}] {company} \u{2014} {title}: ok"),
+            )),
+        },
+        Progress::AuditQuota { detail, checked } => {
+            if detail.is_empty() {
+                Some((
+                    false,
+                    format!("LLM daily limit reached during double-check. Checked {checked} job(s) this run; run scan again later"),
+                ))
+            } else {
+                Some((
+                    false,
+                    format!("LLM daily limit reached during double-check ({detail}). Checked {checked} job(s) this run; run scan again later"),
+                ))
+            }
+        }
     }
+}
+
+pub fn audit_candidates(
+    conn: &rusqlite::Connection,
+    profile: &Profile,
+    season_year: u16,
+    max_age_days: u32,
+    cap: usize,
+    now: i64,
+) -> anyhow::Result<Vec<(Job, PortalPage)>> {
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = db::list_jobs(conn)?;
+    let mut pages = db::unaudited_pages(conn, max_age_days, now)?;
+    let mut matched: Vec<db::Row> = rows
+        .into_iter()
+        .filter(|row| {
+            pages.contains_key(&row.job.id)
+                && judge_row(row, profile, season_year).verdict == Verdict::Apply
+        })
+        .collect();
+    matched.sort_by_key(|row| {
+        (
+            !row.marks.starred,
+            std::cmp::Reverse(row.date_posted),
+            std::cmp::Reverse(row.job.id),
+        )
+    });
+    matched.truncate(cap);
+    Ok(matched
+        .into_iter()
+        .filter_map(|row| pages.remove(&row.job.id).map(|page| (row.job, page)))
+        .collect())
 }
 
 pub fn print_progress(p: &Progress) {
@@ -472,6 +551,7 @@ pub async fn scan_with(
     report(Progress::LlmStarted { total });
 
     let mut done = 0;
+    let mut settle_quota_exhausted = false;
     for (job, page, facts) in candidates {
         match llm_client
             .settle(&job.title, &page, &facts, cfg.season_year)
@@ -496,6 +576,7 @@ pub async fn scan_with(
                 });
             }
             Ok(LlmOutcome::QuotaExhausted(detail)) => {
+                settle_quota_exhausted = true;
                 report(Progress::LlmQuota { detail, settled: done });
                 break;
             }
@@ -512,6 +593,86 @@ pub async fn scan_with(
                     title: job.title,
                     changes: Vec::new(),
                 });
+            }
+        }
+    }
+
+    let audit_cap = match limit {
+        Some(n) => n.min(llm_cfg.double_check_per_scan),
+        None => llm_cfg.double_check_per_scan,
+    };
+
+    if !settle_quota_exhausted && audit_cap > 0 {
+        let audit_list = {
+            let conn = db_conn.lock().unwrap_or_else(|e| e.into_inner());
+            audit_candidates(
+                &conn,
+                &cfg.profile,
+                cfg.season_year,
+                llm_cfg.max_age_days,
+                audit_cap,
+                db::now_unix(),
+            )?
+        };
+        let audit_total = audit_list.len();
+        report(Progress::AuditStarted { total: audit_total });
+
+        let mut audit_done = 0;
+        for (job, page) in audit_list {
+            match llm_client
+                .audit(&job.title, &page, &cfg.profile, cfg.season_year)
+                .await
+            {
+                Ok(AuditOutcome::Requirements(reqs)) => {
+                    let save_res = {
+                        let conn = db_conn.lock().unwrap_or_else(|e| e.into_inner());
+                        db::save_audit(&conn, job.id, &reqs, db::now_unix())
+                    };
+                    audit_done += 1;
+                    if let Err(e) = save_res {
+                        report(Progress::LlmError {
+                            job_id: job.id,
+                            error: format!("double-check save: {e:#}"),
+                        });
+                        report(Progress::AuditChecked {
+                            done: audit_done,
+                            total: audit_total,
+                            company: job.company,
+                            title: job.title,
+                            flag: None,
+                        });
+                    } else {
+                        let flag = reqs.first().map(|r| r.reason.clone());
+                        report(Progress::AuditChecked {
+                            done: audit_done,
+                            total: audit_total,
+                            company: job.company,
+                            title: job.title,
+                            flag,
+                        });
+                    }
+                }
+                Ok(AuditOutcome::QuotaExhausted(detail)) => {
+                    report(Progress::AuditQuota {
+                        detail,
+                        checked: audit_done,
+                    });
+                    break;
+                }
+                Err(e) => {
+                    report(Progress::LlmError {
+                        job_id: job.id,
+                        error: format!("double-check: {e:#}"),
+                    });
+                    audit_done += 1;
+                    report(Progress::AuditChecked {
+                        done: audit_done,
+                        total: audit_total,
+                        company: job.company,
+                        title: job.title,
+                        flag: None,
+                    });
+                }
             }
         }
     }
@@ -832,5 +993,152 @@ mod tests {
                 "LLM daily limit reached. Settled 0 job(s) this run; run scan again later".into()
             ))
         );
+    }
+
+    #[test]
+    fn format_progress_audit_variants() {
+        assert_eq!(
+            format_progress(&Progress::AuditStarted { total: 5 }),
+            None
+        );
+        assert_eq!(
+            format_progress(&Progress::AuditChecked {
+                done: 1,
+                total: 5,
+                company: "Acme".into(),
+                title: "SWE".into(),
+                flag: None,
+            }),
+            Some((false, "[Audit 1/5] Acme \u{2014} SWE: ok".into()))
+        );
+        assert_eq!(
+            format_progress(&Progress::AuditChecked {
+                done: 2,
+                total: 5,
+                company: "Beta".into(),
+                title: "ML".into(),
+                flag: Some("Master's required".into()),
+            }),
+            Some((
+                false,
+                "[Audit 2/5] Beta \u{2014} ML: AI flag: Master's required".into()
+            ))
+        );
+        assert_eq!(
+            format_progress(&Progress::AuditQuota {
+                detail: "TPD limit".into(),
+                checked: 4,
+            }),
+            Some((
+                false,
+                "LLM daily limit reached during double-check (TPD limit). Checked 4 job(s) this run; run scan again later".into()
+            ))
+        );
+        assert_eq!(
+            format_progress(&Progress::AuditQuota {
+                detail: "".into(),
+                checked: 0,
+            }),
+            Some((
+                false,
+                "LLM daily limit reached during double-check. Checked 0 job(s) this run; run scan again later".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn audit_candidates_filters_orders_and_caps() {
+        use crate::model::{ClassYears, Experience, Fact, NewJob, Provider};
+
+        let mut conn = db::open_in_memory().unwrap();
+        let now = 10_000_000i64;
+        let old_date = now - 40 * 86400;
+        let recent_old = now - 2 * 86400;
+        let recent_new = now - 1 * 86400;
+
+        let nj = |id: &str, posted: i64| NewJob {
+            simplify_id: id.into(),
+            company: format!("Co_{id}"),
+            title: format!("Title_{id}"),
+            category: "Software".into(),
+            url: format!("https://example.com/{id}"),
+            provider: Provider::Other,
+            locations: vec![],
+            date_posted: posted,
+            date_updated: posted,
+        };
+
+        // 1..=11
+        db::upsert_jobs(
+            &mut conn,
+            &[
+                nj("apply_old", recent_old),          // id 1: eligible
+                nj("apply_new", recent_new),          // id 2: eligible (newer)
+                nj("apply_starred_expired", old_date), // id 3: starred & expired -> exempt & sorted first
+                nj("no_rule", recent_new),            // id 4: No verdict (citizenship required)
+                nj("maybe_unknown", recent_new),      // id 5: Maybe verdict (unknown gpa)
+                nj("noted", recent_new),              // id 6: note makes it No
+                nj("already_audited", recent_new),    // id 7: audited_at set
+                nj("hidden_job", recent_new),         // id 8: hidden
+                nj("applied_job", recent_new),        // id 9: applied
+                nj("no_page", recent_new),            // id 10: status rules_done but page NULL
+                nj("expired_unstarred", old_date),    // id 11: expired & unstarred
+                nj("inactive", recent_new),           // id 12: active = 0
+                nj("llm_done_unknown", recent_new),   // id 13: llm_done with unknown rules facts -> judge_row says Maybe
+            ],
+        )
+        .unwrap();
+
+        let page = PortalPage {
+            description: "Clean internship".into(),
+            questions: vec![],
+        };
+        let clean_facts = Facts {
+            class_years: Fact { value: ClassYears::Any, evidence: None },
+            gpa: Fact { value: Gpa::NotMentioned, evidence: None },
+            sponsorship: Fact { value: Sponsorship::NotMentioned, evidence: None },
+            citizenship: Fact { value: Citizenship::NotMentioned, evidence: None },
+            experience: Fact { value: Experience::NotMentioned, evidence: None },
+        };
+
+        for id in [1, 2, 3, 6, 7, 8, 9, 11, 12] {
+            db::save_page(&conn, id, &page, &clean_facts).unwrap();
+        }
+        let mut no_facts = clean_facts.clone();
+        no_facts.citizenship.value = Citizenship::Required;
+        db::save_page(&conn, 4, &page, &no_facts).unwrap();
+
+        let mut maybe_facts = clean_facts.clone();
+        maybe_facts.gpa.value = Gpa::Unknown;
+        db::save_page(&conn, 5, &page, &maybe_facts).unwrap();
+        db::save_page(&conn, 13, &page, &maybe_facts).unwrap();
+        db::save_llm(&conn, 13, &clean_facts).unwrap();
+
+        db::set_marks(&conn, 3, db::Marks { starred: true, hidden: false, applied_at: None }).unwrap();
+        db::set_note(&conn, 6, Some("skip me")).unwrap();
+        db::save_audit(&conn, 7, &[], now).unwrap();
+        db::set_marks(&conn, 8, db::Marks { starred: false, hidden: true, applied_at: None }).unwrap();
+        db::set_marks(&conn, 9, db::Marks { starred: false, hidden: false, applied_at: Some(now) }).unwrap();
+        conn.execute("UPDATE jobs SET status = 'rules_done' WHERE id = 10", []).unwrap();
+        conn.execute("UPDATE jobs SET active = 0 WHERE id = 12", []).unwrap();
+
+        let profile = Profile {
+            class_year: 1,
+            expected_graduation: None,
+            gpa: None,
+            needs_sponsorship: true,
+            has_prior_internship: false,
+        };
+
+        let all = audit_candidates(&conn, &profile, 2027, 30, 25, now).unwrap();
+        let ids: Vec<i64> = all.iter().map(|(j, _)| j.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+
+        let capped = audit_candidates(&conn, &profile, 2027, 30, 2, now).unwrap();
+        let capped_ids: Vec<i64> = capped.iter().map(|(j, _)| j.id).collect();
+        assert_eq!(capped_ids, vec![3, 2]);
+
+        let off = audit_candidates(&conn, &profile, 2027, 30, 0, now).unwrap();
+        assert!(off.is_empty());
     }
 }
