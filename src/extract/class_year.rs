@@ -3,10 +3,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::extract::{ev, Input};
-use crate::model::{ClassYears, Fact, Source};
+use crate::model::{ClassYears, Evidence, Fact, Source};
 
 static RISING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\brising\s+(freshm[ea]n\w*|sophomore\w*|junior\w*|senior\w*)\b").expect("valid regex")
+    Regex::new(r"(?i)\brising\s+(?:(?:college|undergraduate|undergrad|university)\s+)?(freshm[ea]n\w*|sophomore\w*|junior\w*|senior\w*)\b").expect("valid regex")
 });
 
 static RISING_NEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -91,7 +91,8 @@ static RANGE_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static LATER_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(20\d\d)\s*(?:\+|or\s+(?:later|after))\b").expect("valid regex")
+    Regex::new(r"(?i)\b(?:(20\d\d)\s*(?:\+|or\s+(?:later|after))|(?:(?:in|on)\s+)?or\s+after\s+(?:[a-z]+\s+)?(20\d\d))\b")
+        .expect("valid regex")
 });
 
 static EARLIER_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -377,9 +378,10 @@ fn parse_grad_years(text: &str, season_year: u16) -> BTreeSet<u16> {
         }
     }
 
-    // 4. Y or later / Y or after
+    // 4. Y or later / Y or after / in or after [Month] Y / on or after [Month] Y
     for cap in LATER_YEARS_RE.captures_iter(&clean) {
-        if let Some(m) = cap.get(1) {
+        let m = cap.get(1).or_else(|| cap.get(2));
+        if let Some(m) = m {
             if let Ok(y) = m.as_str().parse::<u16>() {
                 if (2020..=2040).contains(&y) {
                     for yr in y..=y + 6 {
@@ -490,14 +492,15 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
     }
 
     // 1. Form questions
+    let mut form_other_any: Option<Option<Evidence>> = None;
     for q in &inp.questions {
         if FORM_QUESTION_LABEL_RE.is_match(&q.label) {
-            // Check for "other" in options
+            // Remember "other" in options, but don't override a hard description limit
             if q.options.iter().any(|opt| opt.contains("other")) {
-                return Fact {
-                    value: ClassYears::Any,
-                    evidence: ev(Source::Form, &q.label),
-                };
+                if form_other_any.is_none() {
+                    form_other_any = Some(ev(Source::Form, &q.label));
+                }
+                continue;
             }
 
             let mut form_years = BTreeSet::new();
@@ -561,8 +564,24 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
         }
     }
 
+    let has_desc_years = !desc_years.is_empty();
     let mut combined_years = desc_years;
     combined_years.extend(title_years);
+
+    if has_desc_years {
+        let evidence = desc_ev.or_else(|| ev(Source::Title, &inp.title));
+        return Fact {
+            value: ClassYears::Grad(combined_years),
+            evidence,
+        };
+    }
+
+    if let Some(evidence) = form_other_any {
+        return Fact {
+            value: ClassYears::Any,
+            evidence,
+        };
+    }
 
     if !combined_years.is_empty() {
         let evidence = desc_ev.or_else(|| ev(Source::Title, &inp.title));
@@ -1021,5 +1040,86 @@ mod tests {
         ] {
             assert!(!matches!(cy(t), ClassYears::Grad(_)), "{t}");
         }
+    }
+
+    #[test]
+    fn form_other_does_not_override_description_grad_limit() {
+        let desc = format!(
+            "- Actively pursuing a Bachelor's or Master's degree in Computer Science or similar technical field of study and graduating by June 2028. {}",
+            "You will build reliable distributed systems with our team. ".repeat(3)
+        );
+        assert!(desc.chars().count() > 200);
+        let q = FormQuestion {
+            label: "When do you graduate?".into(),
+            options: ["2027", "2028", "Other"].map(String::from).to_vec(),
+        };
+        let page = PortalPage {
+            description: desc,
+            questions: vec![q.clone()],
+        };
+        let f = class_years(&Input::new("Software Engineer Intern", &page), 2027);
+        match &f.value {
+            ClassYears::Grad(years) => {
+                assert!(years.contains(&2028), "expected 2028 in {years:?}");
+                assert!(!years.contains(&2030), "did not expect 2030 in {years:?}");
+            }
+            other => panic!("expected Grad, got {other:?}"),
+        }
+
+        let no_grad_page = PortalPage {
+            description: "Join our engineering team to build great products. ".repeat(6),
+            questions: vec![q],
+        };
+        let f_any = class_years(&Input::new("Software Engineer Intern", &no_grad_page), 2027);
+        assert_eq!(f_any.value, ClassYears::Any);
+        assert_eq!(f_any.evidence.unwrap().source, Source::Form);
+    }
+
+    #[test]
+    fn apple_grad_before_program_commences() {
+        assert_eq!(
+            cy("Additionally, applicants who are currently enrolled in a degree program must graduate before this program commences on August 23, 2027"),
+            set(&[2027])
+        );
+    }
+
+    #[test]
+    fn in_or_after_month_year_is_or_later() {
+        let pure = cy("- Current enrollment in a BS, MS, or PhD program in Computer Science or a related field, with a graduation date expected in or after December 2027");
+        match pure {
+            ClassYears::Grad(ref years) => {
+                assert!(years.contains(&2027), "expected 2027 in {years:?}");
+                assert!(years.contains(&2030), "expected 2030 in {years:?}");
+            }
+            other => panic!("expected Grad, got {other:?}"),
+        }
+
+        let may_2028 = cy("Graduation expected on or after May 2028.");
+        match may_2028 {
+            ClassYears::Grad(ref years) => {
+                assert!(years.contains(&2028), "expected 2028 in {years:?}");
+                assert!(years.contains(&2030), "expected 2030 in {years:?}");
+                assert!(!years.contains(&2027), "did not expect 2027 in {years:?}");
+            }
+            other => panic!("expected Grad, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rising_with_qualifier_matches_rising() {
+        let emerson = cy("Emerson Collective's summer internship program places rising college sophomores, juniors, and seniors - and, for select opportunities, undergraduate students graduating in 2027 - in paid internship opportunities.");
+        match emerson {
+            ClassYears::Grad(ref years) => {
+                assert!(years.contains(&2028), "expected 2028 in {years:?}");
+                assert!(years.contains(&2029), "expected 2029 in {years:?}");
+                assert!(years.contains(&2030), "expected 2030 in {years:?}");
+            }
+            other => panic!("expected Grad, got {other:?}"),
+        }
+
+        assert_eq!(
+            cy("Open to rising undergraduate juniors."),
+            cy("Open to rising juniors.")
+        );
     }
 }

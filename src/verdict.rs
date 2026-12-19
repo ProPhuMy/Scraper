@@ -205,9 +205,12 @@ pub fn judge(
     // 4. Maybe reasons:
     let mut reasons = Vec::new();
 
-    // - any Unknown -> unclear: {unknown_names joined ", "}
-    if facts.has_unknown() {
-        reasons.push(format!("unclear: {}", facts.unknown_names().join(", ")));
+    // - any Unknown -> couldn't read the job page (if all 5) or unclear: {unknown_names joined ", "}
+    let unknown = facts.unknown_names();
+    if unknown.len() == 5 {
+        reasons.push("couldn't read the job page".to_string());
+    } else if !unknown.is_empty() {
+        reasons.push(format!("unclear: {}", unknown.join(", ")));
     }
 
     // - sponsorship Asked and needs_sponsorship -> asks about sponsorship
@@ -763,10 +766,16 @@ mod tests {
         let f = Facts::unknown();
         let j = judge(Status::RulesDone, Some(&f), &profile(), 2027);
         assert_eq!(j.verdict, Verdict::Maybe);
-        assert_eq!(
-            j.reason,
-            "unclear: class_years, gpa, sponsorship, citizenship, experience"
-        );
+        assert_eq!(j.reason, "couldn't read the job page");
+
+        let mut partial = clean();
+        partial.gpa = Fact {
+            value: Gpa::Unknown,
+            evidence: None,
+        };
+        let j2 = judge(Status::RulesDone, Some(&partial), &profile(), 2027);
+        assert_eq!(j2.verdict, Verdict::Maybe);
+        assert_eq!(j2.reason, "unclear: gpa");
     }
 
     #[test]

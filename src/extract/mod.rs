@@ -12,6 +12,7 @@ pub use experience::experience;
 pub use gpa::gpa;
 pub use sponsorship::sponsorship;
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use regex::Regex;
 
@@ -128,8 +129,27 @@ pub fn ev(source: Source, s: &str) -> Option<Evidence> {
     })
 }
 
+static JOB_WORDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)qualif|requirement|responsibilit|you will|you'll|what you|skills|degree|pursuing|enrolled|major|coursework|\bstudents?\b|candidate")
+        .expect("valid regex")
+});
+
+fn has_job_wording(desc: &str) -> bool {
+    let text = desc.replace('\u{2019}', "'");
+    let mut distinct = HashSet::new();
+    for m in JOB_WORDING_RE.find_iter(&text) {
+        distinct.insert(m.as_str().to_lowercase());
+        if distinct.len() >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn extract(title: &str, page: &PortalPage, season_year: u16) -> Facts {
-    if page.description.chars().count() < 200 && page.questions.is_empty() {
+    if page.questions.is_empty()
+        && (page.description.chars().count() < 200 || !has_job_wording(&page.description))
+    {
         return Facts::unknown();
     }
     let inp = Input::new(title, page);
@@ -153,6 +173,45 @@ mod tests {
             questions: vec![],
         };
         assert_eq!(extract("t", &page, 2027), Facts::unknown());
+    }
+
+    #[test]
+    fn nav_only_page_without_job_wording_is_unknown() {
+        let nav = "Skip to main content - Jobs - Culture - Teams - Early Careers - Apply - Sign In - ".repeat(12);
+        assert!(nav.chars().count() >= 900);
+        let page = PortalPage {
+            description: nav,
+            questions: vec![],
+        };
+        assert_eq!(extract("Software Intern", &page, 2027), Facts::unknown());
+    }
+
+    #[test]
+    fn normal_description_with_job_wording_extracts() {
+        let desc = format!(
+            "Qualifications: pursuing a degree in Computer Science or related field. {}",
+            "You'll collaborate with our engineering team on production services. ".repeat(4)
+        );
+        assert!(desc.chars().count() >= 200);
+        let page = PortalPage {
+            description: desc,
+            questions: vec![],
+        };
+        assert_ne!(extract("Software Intern", &page, 2027), Facts::unknown());
+        assert!(!has_job_wording("Skills and skills only."));
+        assert!(has_job_wording("You\u{2019}ll build Skills and skills."));
+    }
+
+    #[test]
+    fn page_without_job_wording_but_with_questions_skips_guard() {
+        let page = PortalPage {
+            description: "Welcome to our portal.".into(),
+            questions: vec![FormQuestion {
+                label: "Work authorization".into(),
+                options: vec!["Yes".into(), "No".into()],
+            }],
+        };
+        assert_ne!(extract("Software Intern", &page, 2027), Facts::unknown());
     }
 
     #[test]
