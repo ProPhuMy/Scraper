@@ -119,6 +119,10 @@ static PREFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(preferred|preference|preferably|ideal|ideally|a plus|desired|nice to have|typically|usually|generally|encouraged|equivalent\s+(?:\w+\s+)?experience)\b").expect("valid regex")
 });
 
+static PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\([^()]*\)").expect("valid regex")
+});
+
 static EXCLUSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(will not be considered|won't be considered|are not eligible|is not eligible|not be eligible|ineligible)\b").expect("valid regex")
 });
@@ -185,6 +189,31 @@ static COMPLETED_EDU_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+fn strip_preferred_parens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in PAREN_RE.find_iter(text) {
+        out.push_str(&text[last..m.start()]);
+        let after = &text[m.end()..];
+        if !(PREFERENCE_RE.is_match(m.as_str()) && WORD_RE.is_match(after)) {
+            out.push_str(m.as_str());
+        }
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn sentence_years(sent: &str, season_year: u16) -> BTreeSet<u16> {
+    let mut years = BTreeSet::new();
+    if GRAD_SENTENCE_TRIGGER_RE.is_match(sent) && !HS_MENTION_RE.is_match(sent) {
+        years.extend(parse_grad_years(sent, season_year));
+    }
+    years.extend(extract_standing_years(sent, season_year, true));
+    years.extend(completed_years(sent, season_year));
+    years
+}
+
 fn high_school_only(text: &str) -> bool {
     HS_ONLY_RE.is_match(text)
         && !HS_COLLEGE_RE.is_match(text)
@@ -192,16 +221,17 @@ fn high_school_only(text: &str) -> bool {
 }
 
 fn grad_school_only(text: &str) -> bool {
-    if !GRAD_REQ_RE.is_match(text) {
+    let clean = strip_preferred_parens(text);
+    if !GRAD_REQ_RE.is_match(&clean) {
         return false;
     }
-    if PREFERENCE_RE.is_match(text)
-        || EXCLUSION_RE.is_match(text)
-        || GRAD_PAY_RE.is_match(text)
-        || text.contains("unless")
-        || text.contains("or equivalent")
-        || text.ends_with('?')
-        || text.contains("are you")
+    if PREFERENCE_RE.is_match(&clean)
+        || EXCLUSION_RE.is_match(&clean)
+        || GRAD_PAY_RE.is_match(&clean)
+        || clean.contains("unless")
+        || clean.contains("or equivalent")
+        || clean.ends_with('?')
+        || clean.contains("are you")
     {
         return false;
     }
@@ -600,14 +630,10 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
     let mut desc_ev = None;
     let mut first_preferred_ev = None;
     for sent in &inp.sentences {
-        let mut sent_years = BTreeSet::new();
-        if GRAD_SENTENCE_TRIGGER_RE.is_match(sent) && !HS_MENTION_RE.is_match(sent) {
-            sent_years.extend(parse_grad_years(sent, season_year));
-        }
-        sent_years.extend(extract_standing_years(sent, season_year, true));
-        sent_years.extend(completed_years(sent, season_year));
+        let clean = strip_preferred_parens(sent);
+        let sent_years = sentence_years(&clean, season_year);
         if !sent_years.is_empty() {
-            if PREFERENCE_RE.is_match(sent) || EXCLUSION_RE.is_match(sent) {
+            if PREFERENCE_RE.is_match(&clean) || EXCLUSION_RE.is_match(&clean) {
                 if first_preferred_ev.is_none() {
                     first_preferred_ev = ev(Source::Description, sent);
                 }
@@ -617,6 +643,11 @@ pub fn class_years(inp: &Input, season_year: u16) -> Fact<ClassYears> {
                 }
                 desc_years.extend(sent_years);
             }
+        } else if clean != *sent
+            && first_preferred_ev.is_none()
+            && !sentence_years(sent, season_year).is_empty()
+        {
+            first_preferred_ev = ev(Source::Description, sent);
         }
     }
 
@@ -1190,6 +1221,7 @@ mod tests {
             "- Enrolled in a master's degree or PhD program - or advanced graduate study - in Data Science, Analytics, Applied Mathematics.",
             "- Currently enrolled in your first year of an advanced degrees program (MS, or Ph.D.) or will be enrolled by the fall of 2027",
             "- Are enrolled in a PhD",
+            "- Pursuing a PhD (strongly preferred) or Master's degree in Computer Science.",
         ] {
             let desc = format!("{pad}{t}");
             assert_eq!(cy(&desc), ClassYears::GradSchool, "{t}");
@@ -1218,7 +1250,6 @@ mod tests {
             "- Current enrollment in a BS, MS, or PhD program in Computer Science or a related field.",
             "Pursuing a Bachelor's or Master's degree in Computer Science.",
             "- Working towards a degree in Computer Science, Engineering, or other STEM field, preferably in a PhD program, or in a Master's program with some prior research experience.",
-            "- Pursuing a PhD (strongly preferred) or Master's degree in Computer Science.",
             "Are you matriculating in a Master's or PhD program?",
             "Applicants who have graduated before September 2027 will not be considered unless they are entering/applying to a MS or PHD program after graduating.",
             "- Proof of enrollment in current or into next program (MS, PhD)",
@@ -1240,6 +1271,36 @@ mod tests {
         assert_ne!(
             class_years(&Input::new("Scrum Master Intern", &p), 2027).value,
             ClassYears::GradSchool
+        );
+    }
+
+    #[test]
+    fn preferred_parens_only_soften_parenthetical() {
+        let mid_with_paren = "Junior or above (graduate-level preferred) enrolled at an accredited university.";
+        let mid_without_paren = "Junior or above enrolled at an accredited university.";
+        let res = cy(mid_with_paren);
+        assert_eq!(res, cy(mid_without_paren));
+        match &res {
+            ClassYears::Grad(years) => assert!(!years.contains(&2030)),
+            other => panic!("expected Grad, got {other:?}"),
+        }
+
+        let end_paren = cy("Enrolled as a full-time student at an accredited college/university, junior or above (graduate-level candidate preferred)");
+        assert!(!matches!(end_paren, ClassYears::Grad(_)));
+        assert_eq!(end_paren, ClassYears::Unknown);
+
+        assert_eq!(
+            cy("- Senior year in college (preferred)"),
+            ClassYears::Unknown
+        );
+
+        assert_ne!(
+            cy("Junior or above (graduate students preferred)."),
+            ClassYears::GradSchool
+        );
+        assert_eq!(
+            cy("(Juniors preferred) Open to all students."),
+            ClassYears::Unknown
         );
     }
 }

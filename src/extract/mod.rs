@@ -130,7 +130,7 @@ pub fn ev(source: Source, s: &str) -> Option<Evidence> {
 }
 
 static JOB_WORDING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)qualif|requirement|responsibilit|you will|you'll|what you|skills|degree|pursuing|enrolled|major|coursework|\bstudents?\b|candidate")
+    Regex::new(r"(?i)qualif|requirement|responsibilit|you will|you'll|degree|pursuing|enrolled|\bmajor\b|coursework|\bstudents?\b")
         .expect("valid regex")
 });
 
@@ -198,8 +198,22 @@ mod tests {
             questions: vec![],
         };
         assert_ne!(extract("Software Intern", &page, 2027), Facts::unknown());
-        assert!(!has_job_wording("Skills and skills only."));
-        assert!(has_job_wording("You\u{2019}ll build Skills and skills."));
+        assert!(!has_job_wording("Degree and degree only."));
+        assert!(has_job_wording("You\u{2019}ll pursue a degree and degree."));
+    }
+
+    #[test]
+    fn nav_only_page_with_skills_and_candidate_is_unknown() {
+        let nav = format!(
+            "Share your talents and develop your skills ... Refer a friend ... Refer a candidate ... Submit a candidate's profile {}",
+            "- Jobs - Culture - Teams - Early Careers - Apply - Sign In ".repeat(3)
+        );
+        assert!(nav.chars().count() > 200);
+        let page = PortalPage {
+            description: nav,
+            questions: vec![],
+        };
+        assert_eq!(extract("Software Intern", &page, 2027), Facts::unknown());
     }
 
     #[test]
